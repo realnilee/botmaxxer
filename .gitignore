@@ -1,0 +1,18 @@
+# Secrets -- never commit a real token (see .env.example for the template)
+.env
+
+# Runtime data -- the SQLite analysis-history database contains real user
+# data once the bot is live (Phase 12); it is generated at startup
+# (telegram_bot/history.py::init_db), never something to check in.
+data/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local virtualenv
+.venv/
+
+# Generated report artifacts from manual smoke tests / scripts/generate_sample_report.py
+output/

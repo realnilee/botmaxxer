@@ -1,0 +1,1153 @@
+"""Telegram handlers -- the Phase 11/12 conversation flow described in
+docs/06_face_engine_redesign.md sec.23-24. Every call into cv_pipeline goes
+through telegram_bot.services (analyze_face / PdfReportRenderer / photo
+decoding / analysis history) -- this module only orchestrates Telegram I/O,
+session state, and message text/buttons, never geometry/scoring/quality/SQL
+logic of its own.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+from aiogram import F, Router
+from aiogram.filters import Command, CommandStart
+from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardMarkup, Message
+
+from cv_pipeline.landmarks import FaceLandmarkExtractor
+from cv_pipeline.presentation_types import AnalysisResult, PhotoMetadata
+from cv_pipeline.recommendations import RecommendationResult
+from telegram_bot.comparison import ComparisonResult
+from telegram_bot.history import AnalysisRecord
+from telegram_bot.keyboards import (
+    CB_ADD_PROFILE,
+    CB_CONTINUE_FRONT_ONLY,
+    CB_HISTORY_COMPARE_CANCEL,
+    CB_HISTORY_COMPARE_START,
+    CB_HISTORY_OPEN,
+    CB_RESTART,
+    CB_RESUME,
+    CB_RETRY,
+    CB_START_ANALYSIS,
+    MENU_COMPARE_TEXT,
+    MENU_HELP_TEXT,
+    MENU_HISTORY_TEXT,
+    MENU_NEW_ANALYSIS_TEXT,
+    cancel_keyboard,
+    history_compare_select_keyboard,
+    history_delete_confirm_keyboard,
+    history_entry_keyboard,
+    history_list_keyboard,
+    main_menu_keyboard,
+    rejection_keyboard,
+    resume_keyboard,
+    start_keyboard,
+    waiting_for_profile_keyboard,
+)
+from telegram_bot.services import (
+    HISTORY_PAGE_SIZE,
+    IdenticalAnalysesError,
+    PhotoDecodeError,
+    SavedAnalysisUnavailableError,
+    build_comparison,
+    build_recommendations,
+    build_saved_recommendations,
+    decode_photo_bytes,
+    delete_from_history,
+    format_rejection_message,
+    list_history,
+    render_comparison_pdf,
+    render_html,
+    render_pdf,
+    render_recommendations_pdf,
+    render_saved_analysis,
+    render_saved_analysis_html,
+    run_analysis,
+    save_analysis_to_history,
+)
+from cv_pipeline.ru_labels import psl_tier_label_ru
+from telegram_bot.session import Session, SessionManager
+from telegram_bot.states import UserState
+
+logger = logging.getLogger(__name__)
+router = Router(name="looksmax_mvp")
+
+SUPPORT_USERNAME = "@realnileee"
+SUPPORT_LINE = f"🆘 Поддержка: {SUPPORT_USERNAME}\nЕсли что-то не работает или есть вопросы — напиши в поддержку."
+
+START_TEXT = (
+    "Привет 👋\n\n"
+    "Я могу оценить пропорции и визуальные метрики лица "
+    "и прислать подробный отчёт.\n\n"
+    "Для начала отправь фотографию лица анфас."
+)
+# Phase 19 sec.2: sent as a SECOND message right after START_TEXT so the
+# persistent ReplyKeyboardMarkup menu can be attached -- a single
+# sendMessage can only carry one reply_markup (either the inline "Начать
+# оценку" button on the greeting above, or this keyboard, not both).
+MAIN_MENU_HINT_TEXT = (
+    f"{MENU_NEW_ANALYSIS_TEXT} · {MENU_HISTORY_TEXT} · {MENU_COMPARE_TEXT} · {MENU_HELP_TEXT}\n\n"
+    "Меню внизу всегда под рукой — не нужно запоминать команды."
+)
+# Phase 20 sec.3/6/8/9/10: "анализ" retired as the primary user-facing noun
+# (see docs/06_face_engine_redesign.md sec.31); the old "⚠️ Это не
+# медицинская консультация и не диагноз" line is dropped, not reworded --
+# see cv_pipeline/html_report.py's _render_header docstring for why a
+# narrower claim doesn't need that framing at all; support contact and more
+# explicit photo-as-document guidance added per sec.9/10.
+HELP_TEXT = (
+    "❓ Как это работает\n\n"
+    "Бот оценивает фото лица и считает итоговую оценку (0–100 баллов) и PSL-уровень на основе визуальных "
+    "пропорций и метрик — это продуктовая аналитика по фото, а не научная оценка внешности.\n\n"
+    f"{MENU_NEW_ANALYSIS_TEXT} — присылаешь фото анфас (и по желанию профиль), получаешь оценку, "
+    "PSL-уровень, разбор по категориям и рекомендации — всё в одном HTML-отчёте.\n"
+    f"{MENU_HISTORY_TEXT} — история сохраняется и доступна даже после перезапуска бота. Там же можно "
+    "открыть или удалить любую сохранённую оценку.\n"
+    f"{MENU_COMPARE_TEXT} — можно сравнить две сохранённые оценки между собой и увидеть, что изменилось.\n\n"
+    "Как фотографироваться:\n"
+    "• Анфас — смотри прямо в камеру, лицо полностью в кадре, без сильных фильтров.\n"
+    "• Профиль — строго сбоку, максимально чистый ракурс, без волос на лице.\n"
+    "• Хорошее ровное освещение.\n"
+    "• Для максимального качества отправляй фото как файл 📎, а не как обычную фотографию — "
+    "Telegram может сжать обычное фото, из-за чего лицо (особенно в профиль) иногда не распознаётся.\n"
+    "• Если профиль не распознался — попробуй отправить именно его файлом (📎).\n\n"
+    f"{SUPPORT_LINE}"
+)
+RESUME_TEXT = "У тебя уже есть незавершённая оценка."
+RESTART_TEXT = "Начинаем заново 🔄\n\nОтправь фотографию лица анфас."
+CANCEL_TEXT = "Оценка отменена.\n\nКогда захочешь попробовать снова — нажми кнопку ниже."
+FRONT_ACCEPTED_TEXT = (
+    "Фото анфас получено ✅\n\n"
+    "Теперь можно добавить фото в профиль.\n"
+    "Это повысит количество доступных измерений.\n\n"
+    "💡 Профиль лучше отправить файлом (📎), а не обычной фотографией — Telegram может сжать "
+    "фото при обычной отправке, и лицо сбоку иногда перестаёт распознаваться.\n\n"
+    "Что делаем?"
+)
+DUPLICATE_FRONT_TEXT = "Я уже получил анфас.\n\nТы можешь:"
+WAITING_FOR_PROFILE_HINT = "Жду фото в профиль 📸, либо выбери один из вариантов:"
+WAITING_FOR_FRONT_HINT = "Отправь фотографию лица анфас 📸"
+
+PROGRESS_QUALITY = "🔍 Проверяю качество..."
+PROGRESS_ANALYZING = "🧠 Оцениваю лицо..."
+PROGRESS_SCORING = "📊 Рассчитываю показатели..."
+PROGRESS_PDF = "🌐 Формирую отчёт..."
+PROGRESS_DONE = "✅ Готово!"
+
+# Phase 20 sec.5/19: HTML is the ONLY document the Telegram flow sends now
+# -- REPORT_CAPTION/RECOMMENDATIONS_PDF_CAPTION stay defined (still used by
+# _send_report/_send_recommendations, kept for compatibility/tests per
+# sec.19's explicit "не удаляй PDF renderer без необходимости"), but
+# neither caption is used by the live _finalize/cb_history_view flow
+# anymore -- see docs/06_face_engine_redesign.md sec.31.
+REPORT_CAPTION = "📄 Основной отчёт"
+HTML_REPORT_CAPTION = "🌐 Отчёт"
+INVALID_CONTENT_TEXT = "Жду фотографию 📸\n\nОтправь фото лица анфас."
+# Phase 19 sec.13-14: 📎 document upload -- Telegram does not recompress a
+# document the way it does a `photo` (see docs/06_face_engine_redesign.md
+# sec.29 for the confirmed measurement), so this is the practical fix for a
+# profile that keeps failing face detection only through the compressed
+# `photo` path.
+UNSUPPORTED_DOCUMENT_TEXT = "Этот файл не подходит 📎\n\nПришли фото в формате JPG, PNG или WEBP."
+PROFILE_FACE_DETECTION_RETRY_TEXT = (
+    "❌ Не удалось распознать профиль.\n\n"
+    "Чаще всего причина — сжатие фото в Telegram. Попробуй:\n"
+    "• отправить то же фото файлом через 📎 (обычно сразу помогает);\n"
+    "• либо переснять: строго боком, лицо видно полностью, без волос на лице, хорошее освещение."
+)
+REPORT_ERROR_TEXT = "Не удалось сформировать отчёт.\n\nПопробуй ещё раз."
+UNEXPECTED_ERROR_TEXT = "Что-то пошло не так. Попробуй, пожалуйста, ещё раз чуть позже."
+SKIP_NOT_READY_TEXT = "Сначала отправь фотографию анфас."
+ALREADY_PROCESSING_TEXT = "Уже обрабатываю предыдущее фото, подожди немного 🙏"
+HISTORY_OFFER_TEXT = "Хочешь посмотреть историю прошлых оценок?"
+
+# Phase 12 (Phase 20 sec.3: "анализ" -> "оценка" in every user-facing string)
+HISTORY_EMPTY_TEXT = "📚 Мои оценки\n\nУ тебя пока нет сохранённых оценок."
+HISTORY_LIST_ERROR_TEXT = "Не удалось загрузить историю оценок. Попробуй ещё раз позже."
+HISTORY_DELETE_PROMPT_TEXT = "Удалить эту оценку?"
+# Phase 20 sec.4: no separate "Оценка удалена" text anymore -- the
+# confirmation message is edited straight into the freshly rebuilt list (or
+# the empty state), which is stronger, more useful confirmation than a
+# static line (see cb_history_delete_yes).
+HISTORY_DELETE_CANCELLED_TEXT = "Отменено."
+# Phase 12 sec.13: an unsupported schema_version gets its OWN honest
+# message (distinct from the generic "couldn't open it" case below) --
+# never a raw exception/traceback.
+_HISTORY_ERROR_TEXTS = {
+    "not_found": "Не удалось открыть эту оценку. Попробуй ещё раз позже.",
+    "corrupted": "Не удалось открыть эту оценку. Попробуй ещё раз позже.",
+    "unsupported_schema": "Эту старую оценку больше нельзя открыть в текущей версии бота.",
+}
+_HISTORY_GENERIC_ERROR_TEXT = "Не удалось открыть эту оценку. Попробуй ещё раз позже."
+
+# Phase 13: comparison of two saved evaluations
+COMPARE_STEP1_HEADER = "📊 Выбери более старую оценку"
+COMPARE_STEP2_HEADER = "Теперь выбери более новую оценку"
+COMPARE_NOT_ENOUGH_TEXT = "Недостаточно сохранённых оценок для сравнения — нужно минимум две."
+COMPARISON_GENERATING_TEXT = "📊 Сравниваю оценки..."
+COMPARISON_IDENTICAL_TEXT = "Нельзя сравнить оценку с самой собой.\nВыбери другую оценку."
+COMPARISON_CANCELLED_TEXT = "Сравнение отменено."
+COMPARISON_REPORT_CAPTION = "✅ Сравнение готово 📊"
+# Phase 13 sec.12/15: ownership-scoped lookups (telegram_bot.history) return
+# the SAME "not found" result for "doesn't exist" and "belongs to another
+# user" -- deliberately, so a forged id can't be used to enumerate which ids
+# exist for other users (identical invariant to Phase 12's
+# render_saved_analysis, see test_get_and_delete_indistinguishable_for_wrong_owner_vs_missing_id
+# in tests/test_history.py). Because of that, "not found" and "not yours"
+# CANNOT be given two different user-facing messages without adding an
+# unsafe ownership-bypassing lookup (explicitly forbidden, sec.12) -- so
+# both map to ONE deliberately non-committal text below, a considered
+# deviation from this phase's illustrative two-message example; see the
+# Phase 13 final report for the full explanation.
+_COMPARISON_ERROR_TEXTS = {
+    "not_found": "Эта оценка недоступна.",
+    "corrupted": "Не удалось открыть одну из оценок.",
+    "unsupported_schema": "Эту старую оценку больше нельзя открыть в текущей версии бота.",
+}
+_COMPARISON_GENERIC_ERROR_TEXT = "Не удалось сравнить оценки. Попробуй ещё раз позже."
+
+# Phase 14: recommendation engine
+RECOMMENDATIONS_HEADER = "📊 Оценка готова"
+RECOMMENDATIONS_PRIORITIES_HEADER = "🎯 На что обратить внимание:"
+RECOMMENDATIONS_STRENGTHS_HEADER = "💪 Сильные стороны:"
+RECOMMENDATIONS_PDF_CAPTION = "🎯 Рекомендации"
+
+# Phase 15: a forged, hand-crafted, or stale (pre-restart) callback_data
+# string is never trusted to parse cleanly -- see _parse_callback_int/
+# _parse_callback_two_ints below and Phase 15 sec.6.
+INVALID_CALLBACK_TEXT = "Не удалось обработать запрос. Попробуй ещё раз через /history."
+
+
+def _format_history_saved_at(created_at_iso: str) -> str:
+    try:
+        dt = datetime.fromisoformat(created_at_iso)
+    except ValueError:
+        return created_at_iso
+    return dt.strftime("%d.%m.%Y — %H:%M")
+
+
+def _pluralize_ru(n: int, one: str, few: str, many: str) -> str:
+    """Standard Russian plural-form selection (1 оценка / 2 оценки / 5
+    оценок) -- the 11-14 exception (always the 'many' form) applies
+    regardless of the last digit, per standard Russian grammar."""
+    n_abs = abs(n) % 100
+    last_digit = n_abs % 10
+    if 11 <= n_abs <= 14:
+        return many
+    if last_digit == 1:
+        return one
+    if 2 <= last_digit <= 4:
+        return few
+    return many
+
+
+def _format_history_tier(psl_tier: Optional[str]) -> str:
+    return psl_tier_label_ru(psl_tier)
+
+
+def _format_history_score(overall_score: Optional[float]) -> str:
+    return f"{overall_score:.1f}/100" if overall_score is not None else "н/д"
+
+
+def _format_history_page_text(records: list[AnalysisRecord], total: int, page: int) -> str:
+    noun = _pluralize_ru(total, "оценка", "оценки", "оценок")
+    lines = [f"📚 Мои оценки\n\nУ тебя сохранено: {total} {noun}."]
+    start_index = page * HISTORY_PAGE_SIZE
+    for offset, record in enumerate(records, start=1):
+        n = start_index + offset
+        lines.append(
+            f"\n{n}. {_format_history_saved_at(record.created_at)}\n"
+            f"   Оценка: {_format_history_score(record.overall_score)}\n"
+            f"   PSL: {_format_history_tier(record.psl_tier)}"
+        )
+    return "\n".join(lines)
+
+
+def _format_compare_select_text(records: list[AnalysisRecord], page: int, header: str) -> str:
+    lines = [header]
+    start_index = page * HISTORY_PAGE_SIZE
+    for offset, record in enumerate(records, start=1):
+        n = start_index + offset
+        lines.append(
+            f"\n{n}. {_format_history_saved_at(record.created_at)} — "
+            f"Оценка {_format_history_score(record.overall_score)} — PSL {_format_history_tier(record.psl_tier)}"
+        )
+    return "\n".join(lines)
+
+
+def _format_comparison_summary(comparison: ComparisonResult) -> str:
+    if comparison.old_score is not None and comparison.new_score is not None:
+        score_block = (
+            f"Оценка:\n{comparison.old_score:.1f} → {comparison.new_score:.1f}\n"
+            f"Изменение оценки: {comparison.score_delta:+.1f}"
+        )
+    else:
+        score_block = "Оценка: недостаточно данных для сравнения"
+    psl_block = f"PSL:\n{_format_history_tier(comparison.old_psl_tier)} → {_format_history_tier(comparison.new_psl_tier)}"
+    counts_block = (
+        f"Показателей улучшилось: {comparison.improved_count}\n"
+        f"Без изменений: {comparison.unchanged_count}\n"
+        f"Ухудшилось: {comparison.worsened_count}"
+    )
+    if comparison.unavailable_count:
+        counts_block += f"\nНедоступно для сравнения: {comparison.unavailable_count}"
+    return f"📊 Сравнение готово\n\n{score_block}\n\n{psl_block}\n\n{counts_block}\n\nФормирую подробный отчёт..."
+
+
+def _format_recommendations_summary(result: AnalysisResult, recommendations: RecommendationResult) -> str:
+    score = result.psl.score_0_100 if result.psl is not None else None
+    tier = result.psl.tier_label if result.psl is not None else None
+    lines = [RECOMMENDATIONS_HEADER, ""]
+    lines.append(f"Оценка: {score:.1f}/100" if score is not None else "Оценка: н/д")
+    lines.append(f"PSL: {_format_history_tier(tier)}")
+    if recommendations.priorities:
+        lines.append("")
+        lines.append(RECOMMENDATIONS_PRIORITIES_HEADER)
+        for item in recommendations.priorities:
+            lines.append(f"{item.priority}. {item.title}")
+    if recommendations.strengths:
+        lines.append("")
+        lines.append(RECOMMENDATIONS_STRENGTHS_HEADER)
+        for item in recommendations.strengths:
+            lines.append(f"• {item.title}")
+    return "\n".join(lines)
+
+
+def _prompt_for_state(session: Session) -> tuple[str, Optional[InlineKeyboardMarkup]]:
+    if session.state == UserState.WAITING_FOR_FRONT:
+        return WAITING_FOR_FRONT_HINT, None
+    if session.state == UserState.WAITING_FOR_PROFILE:
+        return WAITING_FOR_PROFILE_HINT, waiting_for_profile_keyboard()
+    return ALREADY_PROCESSING_TEXT, None
+
+
+def _parse_callback_int(data: Optional[str]) -> Optional[int]:
+    """Defensive parse for a single trailing int in callback_data (e.g.
+    'history:view:42') -- a forged, hand-edited, or stale callback (a
+    button from before a bot restart/redeploy, or a crafted Bot API
+    request) must never raise inside a handler. Returns None on ANY
+    malformed input (non-numeric, empty, missing) rather than letting
+    int()/ValueError escape -- see Phase 15 sec.6. Deliberately does NOT
+    reject negative/huge-but-numeric values here: those parse fine and are
+    already handled safely and uniformly by the ownership-scoped DB lookup
+    downstream (returns 'not found', see telegram_bot/history.py)."""
+    if not data:
+        return None
+    try:
+        return int(data.rsplit(":", 1)[-1])
+    except ValueError:
+        return None
+
+
+def _parse_callback_two_ints(data: Optional[str]) -> Optional[tuple[int, int]]:
+    """Same, for callback_data carrying TWO trailing ints
+    ('history:cmp2:<older_id>:<newer_id>' / 'history:cmp2p:<older_id>:<page>')
+    -- tolerates any number of parts (a malformed split is not an error
+    here, just an unparseable callback), only the last two matter."""
+    if not data:
+        return None
+    parts = data.split(":")
+    if len(parts) < 2:
+        return None
+    try:
+        return int(parts[-2]), int(parts[-1])
+    except ValueError:
+        return None
+
+
+async def _safe_edit(message: Message, text: str, reply_markup: Optional[InlineKeyboardMarkup] = None) -> None:
+    """Progress-message editing is a UX nicety, not a correctness
+    requirement -- Telegram can reject an edit (e.g. 'message is not
+    modified', message deleted by the user) and that must never break the
+    surrounding analysis flow."""
+    try:
+        await message.edit_text(text, reply_markup=reply_markup)
+    except Exception:
+        logger.debug("event=progress_edit_failed", exc_info=True)
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+@router.message(CommandStart())
+async def cmd_start(message: Message, sessions: SessionManager) -> None:
+    user_id = message.from_user.id
+    session = sessions.get(user_id)
+    if session is not None and session.front_image is not None:
+        logger.info("user_id=%s event=start_resume_prompt", user_id)
+        await message.answer(RESUME_TEXT, reply_markup=resume_keyboard())
+        await message.answer(MAIN_MENU_HINT_TEXT, reply_markup=main_menu_keyboard())
+        return
+    sessions.reset(user_id)
+    logger.info("user_id=%s event=start", user_id)
+    await message.answer(START_TEXT, reply_markup=start_keyboard())
+    # Phase 19 sec.2: persistent main-navigation menu -- a separate message
+    # because a single sendMessage can only carry one reply_markup (see
+    # MAIN_MENU_HINT_TEXT's docstring above).
+    await message.answer(MAIN_MENU_HINT_TEXT, reply_markup=main_menu_keyboard())
+
+
+@router.message(Command("restart"))
+async def cmd_restart(message: Message, sessions: SessionManager) -> None:
+    user_id = message.from_user.id
+    sessions.reset(user_id)
+    logger.info("user_id=%s event=restart", user_id)
+    await message.answer(RESTART_TEXT)
+
+
+@router.message(Command("cancel"))
+async def cmd_cancel(message: Message, sessions: SessionManager) -> None:
+    user_id = message.from_user.id
+    sessions.clear(user_id)
+    logger.info("user_id=%s event=cancel", user_id)
+    await message.answer(CANCEL_TEXT, reply_markup=cancel_keyboard())
+
+
+@router.message(Command("skip"))
+async def cmd_skip(
+    message: Message, sessions: SessionManager, extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock,
+    db_path: Path,
+) -> None:
+    await _continue_front_only(message.from_user.id, message, sessions, extractor, extractor_lock, db_path)
+
+
+@router.message(Command("history"))
+async def cmd_history(message: Message, db_path: Path) -> None:
+    await _send_history_page(message, message.from_user.id, db_path, page=0)
+
+
+@router.message(Command("help"))
+async def cmd_help(message: Message) -> None:
+    logger.info("user_id=%s event=help", message.from_user.id)
+    await message.answer(HELP_TEXT)
+
+
+@router.message(Command("compare"))
+async def cmd_compare(message: Message, db_path: Path) -> None:
+    await _send_compare_start(message, message.from_user.id, db_path)
+
+
+# ---------------------------------------------------------------------------
+# Phase 19 sec.2: persistent main-menu (ReplyKeyboardMarkup) button
+# handlers -- each reuses an EXISTING command's logic, never a copy of it.
+# Must be registered before the F.photo / catch-all handlers further down
+# so these exact-text messages aren't swallowed by handle_other.
+# ---------------------------------------------------------------------------
+
+@router.message(F.text == MENU_NEW_ANALYSIS_TEXT)
+async def menu_new_analysis(message: Message, sessions: SessionManager) -> None:
+    await cmd_restart(message, sessions)
+
+
+@router.message(F.text == MENU_HISTORY_TEXT)
+async def menu_history(message: Message, db_path: Path) -> None:
+    await cmd_history(message, db_path)
+
+
+@router.message(F.text == MENU_COMPARE_TEXT)
+async def menu_compare(message: Message, db_path: Path) -> None:
+    await _send_compare_start(message, message.from_user.id, db_path)
+
+
+@router.message(F.text == MENU_HELP_TEXT)
+async def menu_help(message: Message) -> None:
+    await cmd_help(message)
+
+
+# ---------------------------------------------------------------------------
+# Callback (inline button) handlers
+# ---------------------------------------------------------------------------
+
+@router.callback_query(F.data == CB_START_ANALYSIS)
+async def cb_start_analysis(callback: CallbackQuery, sessions: SessionManager) -> None:
+    await callback.answer()
+    await callback.message.answer(WAITING_FOR_FRONT_HINT)
+
+
+@router.callback_query(F.data == CB_RESUME)
+async def cb_resume(callback: CallbackQuery, sessions: SessionManager) -> None:
+    await callback.answer()
+    session = sessions.get_or_create(callback.from_user.id)
+    text, keyboard = _prompt_for_state(session)
+    await callback.message.answer(text, reply_markup=keyboard)
+
+
+@router.callback_query(F.data == CB_RESTART)
+async def cb_restart(callback: CallbackQuery, sessions: SessionManager) -> None:
+    await callback.answer()
+    user_id = callback.from_user.id
+    sessions.reset(user_id)
+    logger.info("user_id=%s event=restart_via_button", user_id)
+    await callback.message.answer(RESTART_TEXT)
+
+
+@router.callback_query(F.data == CB_ADD_PROFILE)
+async def cb_add_profile(callback: CallbackQuery, sessions: SessionManager) -> None:
+    await callback.answer()
+    await callback.message.answer("Жду фото в профиль 📸")
+
+
+@router.callback_query(F.data == CB_RETRY)
+async def cb_retry(callback: CallbackQuery, sessions: SessionManager) -> None:
+    await callback.answer()
+    session = sessions.get_or_create(callback.from_user.id)
+    text, keyboard = _prompt_for_state(session)
+    await callback.message.answer(text, reply_markup=keyboard)
+
+
+@router.callback_query(F.data == CB_CONTINUE_FRONT_ONLY)
+async def cb_continue_front_only(
+    callback: CallbackQuery, sessions: SessionManager, extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock,
+    db_path: Path,
+) -> None:
+    await callback.answer()
+    await _continue_front_only(callback.from_user.id, callback.message, sessions, extractor, extractor_lock, db_path)
+
+
+# ---------------------------------------------------------------------------
+# Phase 12: analysis history
+# ---------------------------------------------------------------------------
+
+@router.callback_query(F.data == CB_HISTORY_OPEN)
+async def cb_history_open(callback: CallbackQuery, db_path: Path) -> None:
+    await callback.answer()
+    await _send_history_page(callback.message, callback.from_user.id, db_path, page=0)
+
+
+@router.callback_query(F.data.startswith("history:page:"))
+async def cb_history_page(callback: CallbackQuery, db_path: Path) -> None:
+    await callback.answer()
+    page = _parse_callback_int(callback.data)
+    if page is None:
+        await _safe_edit(callback.message, INVALID_CALLBACK_TEXT)
+        return
+    await _edit_history_page(callback.message, callback.from_user.id, db_path, page=page)
+
+
+@router.callback_query(F.data.startswith("history:view:"))
+async def cb_history_view(callback: CallbackQuery, db_path: Path) -> None:
+    await callback.answer()
+    user_id = callback.from_user.id
+    analysis_id = _parse_callback_int(callback.data)
+    if analysis_id is None:
+        await callback.message.answer(INVALID_CALLBACK_TEXT)
+        return
+
+    # Phase 20 sec.5: HTML is the ONLY report the Telegram flow sends now --
+    # same critical-path shape _finalize uses below. render_saved_analysis_html
+    # goes through the same ownership-scoped loader as the old PDF path and
+    # never re-runs analyze_face (see tests/test_history_service.py's
+    # fail-if-called guard).
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:  # Phase 22: see _send_html_report's docstring
+        html_path = Path(tmp_dir) / "report.html"
+        try:
+            await render_saved_analysis_html(db_path, user_id, analysis_id, html_path)
+        except SavedAnalysisUnavailableError as exc:
+            logger.info("user_id=%s event=history_view_unavailable analysis_id=%s reason=%s", user_id, analysis_id, exc.reason)
+            await callback.message.answer(_HISTORY_ERROR_TEXTS.get(exc.reason, _HISTORY_GENERIC_ERROR_TEXT))
+            return
+        except Exception:
+            logger.exception("user_id=%s event=history_view_failed analysis_id=%s", user_id, analysis_id)
+            await callback.message.answer(_HISTORY_GENERIC_ERROR_TEXT)
+            return
+        await callback.message.answer_document(FSInputFile(html_path), caption=HTML_REPORT_CAPTION)
+
+    # Phase 14 sec.17 / Phase 20 sec.5: short in-chat recommendations
+    # SUMMARY for a REOPENED historical analysis -- best-effort, never
+    # re-runs analyze_face. The full recommendations (title + description
+    # for every item) already live INSIDE the HTML report sent above; this
+    # is just a quick glance, not a second delivery of the same content.
+    try:
+        historical_result, recommendations = await build_saved_recommendations(db_path, user_id, analysis_id)
+        await _send_recommendations_summary(callback.message, historical_result, recommendations)
+    except Exception:
+        logger.exception("user_id=%s event=history_recommendations_failed analysis_id=%s", user_id, analysis_id)
+
+
+@router.callback_query(F.data.startswith("history:del:"))
+async def cb_history_delete_prompt(callback: CallbackQuery) -> None:
+    await callback.answer()
+    parsed = _parse_callback_two_ints(callback.data)
+    if parsed is None:
+        await callback.message.answer(INVALID_CALLBACK_TEXT)
+        return
+    analysis_id, page = parsed
+    await callback.message.answer(HISTORY_DELETE_PROMPT_TEXT, reply_markup=history_delete_confirm_keyboard(analysis_id, page))
+
+
+@router.callback_query(F.data.startswith("history:delyes:"))
+async def cb_history_delete_yes(callback: CallbackQuery, db_path: Path) -> None:
+    await callback.answer()
+    user_id = callback.from_user.id
+    parsed = _parse_callback_two_ints(callback.data)
+    if parsed is None:
+        await _safe_edit(callback.message, INVALID_CALLBACK_TEXT)
+        return
+    analysis_id, page = parsed
+    try:
+        deleted = await delete_from_history(db_path, user_id, analysis_id)
+    except Exception:
+        logger.exception("user_id=%s event=history_delete_failed analysis_id=%s", user_id, analysis_id)
+        await _safe_edit(callback.message, _HISTORY_GENERIC_ERROR_TEXT)
+        return
+    if not deleted:
+        await _safe_edit(callback.message, _HISTORY_GENERIC_ERROR_TEXT)
+        return
+    # Phase 20 sec.4: dynamic update -- rebuild the list at the SAME page
+    # this delete button was shown on (right after removing the row) and
+    # show it in place of the confirmation prompt, instead of leaving a
+    # stale "N сохранено" list around until the user re-runs /history.
+    # _build_history_page already degrades page/total correctly if this
+    # was the last item on that page (clamps to the new last page, or the
+    # empty state if nothing is left at all) -- no separate logic needed
+    # here for "was this the last one".
+    logger.info("user_id=%s event=history_delete_confirmed analysis_id=%s", user_id, analysis_id)
+    await _edit_history_page(callback.message, user_id, db_path, page=page)
+
+
+@router.callback_query(F.data.startswith("history:delno:"))
+async def cb_history_delete_no(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await _safe_edit(callback.message, HISTORY_DELETE_CANCELLED_TEXT)
+
+
+async def _send_history_page(chat: Message, user_id: int, db_path: Path, *, page: int) -> None:
+    text, keyboard = await _build_history_page(user_id, db_path, page)
+    await chat.answer(text, reply_markup=keyboard)
+
+
+async def _edit_history_page(message: Message, user_id: int, db_path: Path, *, page: int) -> None:
+    text, keyboard = await _build_history_page(user_id, db_path, page)
+    await _safe_edit(message, text, reply_markup=keyboard)
+
+
+async def _build_history_page(user_id: int, db_path: Path, page: int) -> tuple[str, Optional[InlineKeyboardMarkup]]:
+    # Phase 15 sec.13: a forged/stale page number (negative, or past the
+    # last real page -- e.g. records were deleted since the button was
+    # shown) must degrade to a real page, not a blank one or a crash.
+    page = max(0, page)
+    try:
+        records, total = await list_history(db_path, user_id, page=page)
+    except Exception:
+        logger.exception("user_id=%s event=history_list_failed", user_id)
+        return HISTORY_LIST_ERROR_TEXT, None
+    if total == 0:
+        # Phase 21 sec.16: an empty state must still offer a next action,
+        # not a dead end -- reuses the exact same button cancel_keyboard()
+        # already offers for the identical "start a new evaluation" intent.
+        return HISTORY_EMPTY_TEXT, cancel_keyboard()
+    total_pages = max(1, math.ceil(total / HISTORY_PAGE_SIZE))
+    if page >= total_pages:
+        page = total_pages - 1
+        records, total = await list_history(db_path, user_id, page=page)
+    text = _format_history_page_text(records, total, page)
+    keyboard = history_list_keyboard(records, page=page, total_pages=total_pages, total=total)
+    return text, keyboard
+
+
+# ---------------------------------------------------------------------------
+# Phase 13: analysis comparison
+# ---------------------------------------------------------------------------
+
+@router.callback_query(F.data == CB_HISTORY_COMPARE_START)
+async def cb_history_compare_start(callback: CallbackQuery, db_path: Path) -> None:
+    await callback.answer()
+    await _edit_compare_step(callback.message, callback.from_user.id, db_path, step=1, older_id=None, page=0)
+
+
+@router.callback_query(F.data.startswith("history:cmp1p:"))
+async def cb_history_compare_page1(callback: CallbackQuery, db_path: Path) -> None:
+    await callback.answer()
+    page = _parse_callback_int(callback.data)
+    if page is None:
+        await _safe_edit(callback.message, INVALID_CALLBACK_TEXT)
+        return
+    await _edit_compare_step(callback.message, callback.from_user.id, db_path, step=1, older_id=None, page=page)
+
+
+@router.callback_query(F.data.startswith("history:cmp1:"))
+async def cb_history_compare_pick_older(callback: CallbackQuery, db_path: Path) -> None:
+    await callback.answer()
+    older_id = _parse_callback_int(callback.data)
+    if older_id is None:
+        await _safe_edit(callback.message, INVALID_CALLBACK_TEXT)
+        return
+    await _edit_compare_step(callback.message, callback.from_user.id, db_path, step=2, older_id=older_id, page=0)
+
+
+@router.callback_query(F.data.startswith("history:cmp2p:"))
+async def cb_history_compare_page2(callback: CallbackQuery, db_path: Path) -> None:
+    await callback.answer()
+    parsed = _parse_callback_two_ints(callback.data)
+    if parsed is None:
+        await _safe_edit(callback.message, INVALID_CALLBACK_TEXT)
+        return
+    older_id, page = parsed
+    await _edit_compare_step(callback.message, callback.from_user.id, db_path, step=2, older_id=older_id, page=page)
+
+
+@router.callback_query(F.data == CB_HISTORY_COMPARE_CANCEL)
+async def cb_history_compare_cancel(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await _safe_edit(callback.message, COMPARISON_CANCELLED_TEXT)
+
+
+@router.callback_query(F.data.startswith("history:cmp2:"))
+async def cb_history_compare_finish(callback: CallbackQuery, db_path: Path) -> None:
+    await callback.answer()
+    user_id = callback.from_user.id
+    parsed = _parse_callback_two_ints(callback.data)
+    if parsed is None:
+        await callback.message.answer(INVALID_CALLBACK_TEXT)
+        return
+    older_id, newer_id = parsed
+
+    # Phase 13 sec.11: checked BEFORE any DB lookup/PDF generation.
+    if older_id == newer_id:
+        await callback.message.answer(COMPARISON_IDENTICAL_TEXT)
+        return
+
+    progress = await callback.message.answer(COMPARISON_GENERATING_TEXT)
+    try:
+        comparison, older_record, newer_record, older_result, newer_result = await build_comparison(
+            db_path, user_id, older_id, newer_id,
+        )
+    except IdenticalAnalysesError:
+        await _safe_edit(progress, COMPARISON_IDENTICAL_TEXT)
+        return
+    except SavedAnalysisUnavailableError as exc:
+        logger.info(
+            "user_id=%s event=comparison_unavailable older_id=%s newer_id=%s reason=%s",
+            user_id, older_id, newer_id, exc.reason,
+        )
+        await _safe_edit(progress, _COMPARISON_ERROR_TEXTS.get(exc.reason, _COMPARISON_GENERIC_ERROR_TEXT))
+        return
+    except Exception:
+        logger.exception("user_id=%s event=comparison_failed older_id=%s newer_id=%s", user_id, older_id, newer_id)
+        await _safe_edit(progress, _COMPARISON_GENERIC_ERROR_TEXT)
+        return
+
+    await _safe_edit(progress, _format_comparison_summary(comparison))
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:  # Phase 22: see _send_html_report's docstring
+        pdf_path = Path(tmp_dir) / "comparison.pdf"
+        try:
+            await render_comparison_pdf(
+                comparison, older_result, newer_result, older_record.created_at, newer_record.created_at, pdf_path,
+            )
+        except Exception:
+            logger.exception(
+                "user_id=%s event=comparison_pdf_failed older_id=%s newer_id=%s", user_id, older_id, newer_id,
+            )
+            await callback.message.answer(_COMPARISON_GENERIC_ERROR_TEXT)
+            return
+        await callback.message.answer_document(FSInputFile(pdf_path), caption=COMPARISON_REPORT_CAPTION)
+
+
+async def _edit_compare_step(
+    message: Message, user_id: int, db_path: Path, *, step: int, older_id: Optional[int], page: int,
+) -> None:
+    text, keyboard = await _build_compare_step(user_id, db_path, step=step, older_id=older_id, page=page)
+    await _safe_edit(message, text, reply_markup=keyboard)
+
+
+async def _send_compare_start(chat: Message, user_id: int, db_path: Path) -> None:
+    """Phase 19: entry point for /compare and the 📊 Сравнить menu button --
+    both are plain text messages, not callbacks, so there's no existing
+    message to EDIT (unlike CB_HISTORY_COMPARE_START's cb_history_compare_start,
+    which edits the history list message in place). Reuses the exact same
+    _build_compare_step step-1 state the inline flow already uses; only the
+    delivery (a new message vs. an edit) differs -- no comparison logic is
+    duplicated."""
+    text, keyboard = await _build_compare_step(user_id, db_path, step=1, older_id=None, page=0)
+    await chat.answer(text, reply_markup=keyboard)
+
+
+async def _build_compare_step(
+    user_id: int, db_path: Path, *, step: int, older_id: Optional[int], page: int,
+) -> tuple[str, Optional[InlineKeyboardMarkup]]:
+    # Phase 15 sec.13/14: same page-clamping as _build_history_page.
+    page = max(0, page)
+    try:
+        records, total = await list_history(db_path, user_id, page=page)
+    except Exception:
+        logger.exception("user_id=%s event=history_list_failed", user_id)
+        return HISTORY_LIST_ERROR_TEXT, None
+    if total < 2:
+        # Phase 21 sec.16: same "offer a next action" fix as the empty
+        # history list above.
+        return COMPARE_NOT_ENOUGH_TEXT, cancel_keyboard()
+    total_pages = max(1, math.ceil(total / HISTORY_PAGE_SIZE))
+    if page >= total_pages:
+        page = total_pages - 1
+        records, total = await list_history(db_path, user_id, page=page)
+    header = COMPARE_STEP1_HEADER if step == 1 else COMPARE_STEP2_HEADER
+    text = _format_compare_select_text(records, page, header)
+    keyboard = history_compare_select_keyboard(records, step=step, page=page, total_pages=total_pages, older_id=older_id)
+    return text, keyboard
+
+
+# ---------------------------------------------------------------------------
+# Photos and everything else
+# ---------------------------------------------------------------------------
+
+_ACCEPTED_DOCUMENT_MIME_TYPES = {"image/jpeg", "image/png", "image/webp"}
+_ACCEPTED_DOCUMENT_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
+
+
+async def _download_and_decode(message: Message, file_id: str, *, source: str) -> np.ndarray:
+    """Shared by handle_photo and handle_document (Phase 19 sec.13) -- the
+    only difference between the two upload paths is which file_id is used
+    to look up the file; decoding and everything downstream (quality gate,
+    face detection, scoring) is the exact same existing pipeline either
+    way. `source` only names the log event (photo_downloaded vs
+    document_downloaded), never logs the bytes themselves -- see
+    docs/06_face_engine_redesign.md sec.29 for why this measurement
+    mattered (Telegram's own photo-mode compression, confirmed there as the
+    root cause of profile face-detection failures that don't reproduce
+    offline)."""
+    file = await message.bot.get_file(file_id)
+    buffer = await message.bot.download_file(file.file_path)
+    raw_bytes = buffer.read()
+    image_bgr = decode_photo_bytes(raw_bytes)
+    logger.info(
+        "user_id=%s event=%s_downloaded width=%s height=%s bytes=%s",
+        message.from_user.id, source, image_bgr.shape[1], image_bgr.shape[0], len(raw_bytes),
+    )
+    return image_bgr
+
+
+async def _dispatch_incoming_image(
+    message: Message, sessions: SessionManager, session: Session, image_bgr: np.ndarray,
+    extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock, db_path: Path,
+    profile_fallback_extractor: Optional[FaceLandmarkExtractor] = None,
+) -> None:
+    """Shared front/profile dispatch, identical for a `photo` or `document`
+    upload once decoded -- see _download_and_decode's docstring."""
+    user_id = message.from_user.id
+    if session.state == UserState.WAITING_FOR_FRONT:
+        await _handle_front(user_id, message, sessions, session, image_bgr, extractor, extractor_lock)
+    else:
+        await _handle_profile(
+            user_id, message, sessions, session, image_bgr, extractor, extractor_lock, db_path,
+            profile_fallback_extractor=profile_fallback_extractor,
+        )
+
+
+@router.message(F.photo)
+async def handle_photo(
+    message: Message, sessions: SessionManager, extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock,
+    db_path: Path, profile_fallback_extractor: Optional[FaceLandmarkExtractor] = None,
+) -> None:
+    user_id = message.from_user.id
+    session = sessions.get_or_create(user_id)
+
+    if session.state == UserState.PROCESSING:
+        await message.answer(ALREADY_PROCESSING_TEXT)
+        return
+
+    try:
+        photo = message.photo[-1]  # highest-resolution size Telegram offers
+        image_bgr = await _download_and_decode(message, photo.file_id, source="photo")
+    except PhotoDecodeError:
+        logger.info("user_id=%s event=photo_decode_failed", user_id)
+        await message.answer(INVALID_CONTENT_TEXT)
+        return
+    except Exception:
+        logger.exception("user_id=%s event=telegram_download_failed", user_id)
+        await message.answer(UNEXPECTED_ERROR_TEXT)
+        return
+
+    await _dispatch_incoming_image(
+        message, sessions, session, image_bgr, extractor, extractor_lock, db_path,
+        profile_fallback_extractor=profile_fallback_extractor,
+    )
+
+
+@router.message(F.document)
+async def handle_document(
+    message: Message, sessions: SessionManager, extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock,
+    db_path: Path, profile_fallback_extractor: Optional[FaceLandmarkExtractor] = None,
+) -> None:
+    """Phase 19 sec.13: 📎 'send the original' fallback -- Telegram does not
+    recompress a document upload the way it does a `photo`, so this reaches
+    the exact same decode_photo_bytes -> quality gate -> analyze_face
+    pipeline handle_photo already uses, just fed from an uncompressed
+    source. Only jpg/jpeg/png/webp are accepted -- anything else gets a
+    clear rejection instead of a confusing decode failure."""
+    user_id = message.from_user.id
+    session = sessions.get_or_create(user_id)
+
+    if session.state == UserState.PROCESSING:
+        await message.answer(ALREADY_PROCESSING_TEXT)
+        return
+
+    document = message.document
+    mime_ok = document.mime_type in _ACCEPTED_DOCUMENT_MIME_TYPES if document.mime_type else False
+    name_ok = (document.file_name or "").lower().endswith(_ACCEPTED_DOCUMENT_EXTENSIONS)
+    if not (mime_ok or name_ok):
+        logger.info("user_id=%s event=document_rejected_unsupported_type mime=%s", user_id, document.mime_type)
+        await message.answer(UNSUPPORTED_DOCUMENT_TEXT)
+        return
+
+    try:
+        image_bgr = await _download_and_decode(message, document.file_id, source="document")
+    except PhotoDecodeError:
+        logger.info("user_id=%s event=document_decode_failed", user_id)
+        await message.answer(INVALID_CONTENT_TEXT)
+        return
+    except Exception:
+        logger.exception("user_id=%s event=telegram_document_download_failed", user_id)
+        await message.answer(UNEXPECTED_ERROR_TEXT)
+        return
+
+    await _dispatch_incoming_image(
+        message, sessions, session, image_bgr, extractor, extractor_lock, db_path,
+        profile_fallback_extractor=profile_fallback_extractor,
+    )
+
+
+@router.message()
+async def handle_other(message: Message) -> None:
+    await message.answer(INVALID_CONTENT_TEXT)
+
+
+# ---------------------------------------------------------------------------
+# Core flow
+# ---------------------------------------------------------------------------
+
+async def _handle_front(
+    user_id: int, chat: Message, sessions: SessionManager, session: Session, image_bgr: np.ndarray,
+    extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock,
+) -> None:
+    session.state = UserState.PROCESSING
+    progress = await chat.answer(PROGRESS_QUALITY)
+    try:
+        await _safe_edit(progress, PROGRESS_ANALYZING)
+        result = await run_analysis(image_bgr, None, extractor=extractor, extractor_lock=extractor_lock)
+    except Exception:
+        logger.exception("user_id=%s event=analysis_failed stage=front", user_id)
+        session.state = UserState.WAITING_FOR_FRONT
+        await _safe_edit(progress, UNEXPECTED_ERROR_TEXT)
+        return
+
+    if result.front_photo is None or result.front_photo.rejected:
+        logger.info("user_id=%s event=front_rejected", user_id)
+        session.state = UserState.WAITING_FOR_FRONT
+        await _safe_edit(progress, _rejection_text(result.front_photo), reply_markup=rejection_keyboard())
+        return
+
+    logger.info("user_id=%s event=front_accepted", user_id)
+    session.front_image = image_bgr
+    session.state = UserState.WAITING_FOR_PROFILE
+    await _safe_edit(progress, FRONT_ACCEPTED_TEXT, reply_markup=waiting_for_profile_keyboard())
+
+
+async def _handle_profile(
+    user_id: int, chat: Message, sessions: SessionManager, session: Session, image_bgr: np.ndarray,
+    extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock, db_path: Path,
+    profile_fallback_extractor: Optional[FaceLandmarkExtractor] = None,
+) -> None:
+    await _finalize(
+        user_id, chat, sessions, session.front_image, image_bgr, extractor, extractor_lock, db_path,
+        profile_fallback_extractor=profile_fallback_extractor,
+    )
+
+
+async def _continue_front_only(
+    user_id: int, chat: Message, sessions: SessionManager, extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock,
+    db_path: Path,
+) -> None:
+    session = sessions.get(user_id)
+    if session is not None and session.state == UserState.PROCESSING:
+        await chat.answer(ALREADY_PROCESSING_TEXT)
+        return
+    if session is None or session.state != UserState.WAITING_FOR_PROFILE or session.front_image is None:
+        await chat.answer(SKIP_NOT_READY_TEXT)
+        return
+    logger.info("user_id=%s event=continue_front_only", user_id)
+    await _finalize(user_id, chat, sessions, session.front_image, None, extractor, extractor_lock, db_path)
+
+
+def _rejection_text(photo: Optional[PhotoMetadata]) -> str:
+    # Phase 19 sec.14: a profile photo that fails at the face_detection stage
+    # gets a SPECIFIC, actionable message (confirmed root cause: Telegram's
+    # own photo-mode compression, see docs/06_face_engine_redesign.md
+    # sec.29) instead of the generic rejection text -- format_rejection_message
+    # itself is untouched, still used for every other rejection shape.
+    if photo is not None and photo.view == "profile" and photo.rejection_stage == "face_detection":
+        return PROFILE_FACE_DETECTION_RETRY_TEXT
+    return format_rejection_message(photo) if photo is not None else UNEXPECTED_ERROR_TEXT
+
+
+async def _finalize(
+    user_id: int, chat: Message, sessions: SessionManager, front_image: np.ndarray, profile_image: Optional[np.ndarray],
+    extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock, db_path: Path,
+    profile_fallback_extractor: Optional[FaceLandmarkExtractor] = None,
+) -> None:
+    session = sessions.get_or_create(user_id)
+    session.state = UserState.PROCESSING
+    started = time.monotonic()
+    logger.info("user_id=%s event=processing_started has_profile=%s", user_id, profile_image is not None)
+
+    progress = await chat.answer(PROGRESS_QUALITY)
+
+    try:
+        await _safe_edit(progress, PROGRESS_ANALYZING)
+        # embed_images=True ONLY here (the final, report-producing call) --
+        # the resulting photo goes straight back into this same user's own
+        # PDF and nowhere else; see cv_pipeline/analyze.py's embed_images
+        # docstring and docs/06_face_engine_redesign.md sec.23.
+        result = await run_analysis(
+            front_image, profile_image, extractor=extractor, extractor_lock=extractor_lock, embed_images=True,
+            profile_fallback_extractor=profile_fallback_extractor,
+        )
+    except Exception:
+        logger.exception("user_id=%s event=analysis_failed stage=finalize", user_id)
+        # Guarded: a concurrent /restart or /cancel may have already
+        # replaced/removed this user's session while analysis was running
+        # in the background -- clearing BY KEY here would wipe out
+        # whatever fresher session the user has since started (Phase 15
+        # sec.4). Only touch it if it's still the same session object.
+        if sessions.is_current(user_id, session):
+            sessions.clear(user_id)
+        await _safe_edit(progress, UNEXPECTED_ERROR_TEXT)
+        return
+
+    if result.front_photo is None or result.front_photo.rejected:
+        logger.info("user_id=%s event=front_rejected_at_finalize", user_id)
+        if sessions.is_current(user_id, session):
+            sessions.reset(user_id)
+        await _safe_edit(progress, _rejection_text(result.front_photo), reply_markup=rejection_keyboard())
+        return
+
+    if profile_image is not None and (result.profile_photo is None or result.profile_photo.rejected):
+        stage = result.profile_photo.rejection_stage if result.profile_photo is not None else None
+        yaw = result.profile_photo.yaw_degrees if result.profile_photo is not None else None
+        logger.info("user_id=%s event=profile_rejected stage=%s yaw=%s", user_id, stage, yaw)
+        session.state = UserState.WAITING_FOR_PROFILE  # keep front_image, let them retry or continue front-only
+        if stage == "angle_mismatch":
+            # Most likely explanation, using the EXISTING rejection_stage
+            # classification (not a new heuristic): the photo just sent
+            # doesn't look like a profile -- often because the user resent
+            # their front photo by mistake. Same friendly options either way.
+            await _safe_edit(progress, DUPLICATE_FRONT_TEXT, reply_markup=waiting_for_profile_keyboard())
+        else:
+            await _safe_edit(progress, _rejection_text(result.profile_photo), reply_markup=rejection_keyboard())
+        return
+
+    profile_yaw = result.profile_photo.yaw_degrees if result.profile_photo is not None else None
+    logger.info(
+        "user_id=%s event=analysis_accepted has_profile=%s profile_yaw=%s", user_id, profile_image is not None, profile_yaw,
+    )
+    await _safe_edit(progress, PROGRESS_SCORING)
+    await _safe_edit(progress, PROGRESS_PDF)
+
+    # Phase 20 sec.5/19: HTML is now the ONLY report the Telegram flow
+    # sends -- the critical path (a failure here IS reported to the user,
+    # matching what the main PDF used to be). render_pdf/_send_report are
+    # kept defined below for compatibility/tests but are no longer called
+    # from this flow.
+    try:
+        await _send_html_report(chat, result)
+        await _safe_edit(progress, PROGRESS_DONE)
+        logger.info("user_id=%s event=html_generated", user_id)
+    except Exception:
+        logger.exception("user_id=%s event=html_generation_failed", user_id)
+        await _safe_edit(progress, REPORT_ERROR_TEXT)
+        return
+    finally:
+        elapsed = time.monotonic() - started
+        logger.info("user_id=%s event=processing_finished processing_time=%.2f", user_id, elapsed)
+
+    # Phase 14 / Phase 20 sec.5: best-effort, non-blocking short in-chat
+    # recommendations SUMMARY -- the full recommendations (title +
+    # description for every item) already live INSIDE the HTML report just
+    # sent (see cv_pipeline/html_report.py::_render_recommendations); this
+    # is a quick glance, not a second delivery of the same content, and no
+    # longer sends a separate recommendations PDF.
+    try:
+        recommendations = build_recommendations(result)
+        await _send_recommendations_summary(chat, result, recommendations)
+    except Exception:
+        logger.exception("user_id=%s event=recommendations_failed", user_id)
+
+    # Phase 12: only a genuinely successful, non-rejected analysis reaches
+    # this point (both rejection branches above already returned) -- save
+    # AFTER the PDF is safely in the user's hands, and a DB hiccup here
+    # must never retroactively spoil an otherwise-successful report or
+    # crash the bot (Phase 12 sec.15) -- best-effort, logged, swallowed.
+    try:
+        await save_analysis_to_history(db_path, user_id, result)
+    except Exception:
+        logger.exception("user_id=%s event=history_save_failed", user_id)
+
+    # Guarded for the same reason as the two branches above -- see Phase 15
+    # sec.4. If the user has since started a NEWER session (via a
+    # concurrent /restart while this analysis was running), leave it alone.
+    if sessions.is_current(user_id, session):
+        sessions.clear(user_id)
+    await chat.answer(HISTORY_OFFER_TEXT, reply_markup=history_entry_keyboard())
+
+
+async def _send_report(chat: Message, result: AnalysisResult) -> None:
+    """Isolated so tests can patch/inspect PDF generation without a full
+    Telegram round-trip. Cleans up the temporary PDF unconditionally
+    (tempfile.TemporaryDirectory's own __exit__), regardless of whether
+    sending succeeds -- no report file survives this function returning or
+    raising."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:  # Phase 22: see _send_html_report's docstring
+        pdf_path = Path(tmp_dir) / "report.pdf"
+        await render_pdf(result, pdf_path)
+        await chat.answer_document(FSInputFile(pdf_path), caption=REPORT_CAPTION)
+
+
+async def _send_html_report(chat: Message, result: AnalysisResult) -> None:
+    """Phase 19/20: the standalone HTML report -- now the ONLY document the
+    live Telegram flow sends (see _finalize/cb_history_view). Same
+    temp-file cleanup shape as the legacy _send_report.
+
+    Phase 22 (found during live testing, unrelated to profile detection):
+    `ignore_cleanup_errors=True` -- when chat.answer_document() times out
+    mid-upload, Windows can still hold the file handle open for a moment
+    after aiohttp cancels the request, so TemporaryDirectory's own __exit__
+    (shutil.rmtree) raised PermissionError/NotADirectoryError on top of the
+    original network error, burying it in a second, unrelated traceback.
+    The temp file is process-scoped OS temp storage, not user data that
+    must be deleted synchronously -- worst case a handful of small HTML
+    files remain in %TEMP% until the OS cleans it, no different from any
+    other program's transient temp-file leak under Windows' own cleanup."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+        html_path = Path(tmp_dir) / "report.html"
+        await render_html(result, html_path)
+        await chat.answer_document(FSInputFile(html_path), caption=HTML_REPORT_CAPTION)
+
+
+async def _send_recommendations_summary(chat: Message, result: AnalysisResult, recommendations: RecommendationResult) -> None:
+    """Phase 20 sec.5/18: the short in-chat TEXT summary only -- what
+    _finalize/cb_history_view actually call now. The full recommendations
+    (title + description for every item) live INSIDE the HTML report
+    itself (cv_pipeline/html_report.py::_render_recommendations), so this
+    is a quick glance, not the primary delivery mechanism."""
+    await chat.answer(_format_recommendations_summary(result, recommendations))
+
+
+async def _send_recommendations(chat: Message, result: AnalysisResult, recommendations: RecommendationResult) -> None:
+    """Legacy PDF-era variant (text summary + recommendations.pdf) -- kept
+    defined and tested for compatibility (sec.19: "не удаляй PDF renderer
+    без необходимости"), but the live Telegram flow calls
+    _send_recommendations_summary instead, never this. Builds on it rather
+    than duplicating the text-formatting call."""
+    await _send_recommendations_summary(chat, result, recommendations)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:  # Phase 22: see _send_html_report's docstring
+        pdf_path = Path(tmp_dir) / "recommendations.pdf"
+        await render_recommendations_pdf(result, recommendations, pdf_path)
+        await chat.answer_document(FSInputFile(pdf_path), caption=RECOMMENDATIONS_PDF_CAPTION)
