@@ -24,13 +24,24 @@ from telegram_bot.states import UserState
 
 @dataclass
 class Session:
-    # A fresh session always starts by asking sex before any photo -- see
-    # handlers.py's WAITING_FOR_SEX prompt. `sex` stays None until the user
-    # answers; it is the ONLY source of sex this bot ever uses (no geometric
-    # auto-detection, see cv_pipeline/presentation.py's build_analysis_result
-    # docstring) and is carried unchanged into run_analysis for the whole
-    # rest of this session, front-only retries included.
-    state: UserState = UserState.WAITING_FOR_SEX
+    # A fresh session's default state is WAITING_FOR_CONSENT -- but WHICH
+    # prompt a user actually sees first is decided by handlers.py at
+    # session-creation time (cmd_start/cb_start_analysis/cmd_restart), by
+    # checking telegram_bot.history.has_given_consent against the SQLite
+    # consent record (a separate, PERSISTED fact that survives bot
+    # restarts -- unlike this in-memory Session). A returning user with an
+    # on-file consent record has their session created directly at
+    # WAITING_FOR_SEX, skipping the consent screen entirely; this default
+    # only matters for a user who has never consented (or whose consent
+    # was recorded under an older policy_version).
+    #
+    # After consent, the flow asks sex before any photo -- see handlers.py's
+    # WAITING_FOR_SEX prompt. `sex` stays None until the user answers; it is
+    # the ONLY source of sex this bot ever uses (no geometric auto-detection,
+    # see cv_pipeline/presentation.py's build_analysis_result docstring) and
+    # is carried unchanged into run_analysis for the whole rest of this
+    # session, front-only retries included.
+    state: UserState = UserState.WAITING_FOR_CONSENT
     sex: Optional[Sex] = None
     front_image: Optional[np.ndarray] = None
 

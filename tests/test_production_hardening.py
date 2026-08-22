@@ -20,7 +20,7 @@ from telegram_bot.session import SessionManager
 from telegram_bot.states import UserState
 from tests._presentation_fixtures import empty_result
 from tests.test_analysis_schema import _synthetic_full_result
-from tests.test_telegram_bot import _make_callback, _make_message, _valid_sized_jpeg_bytes
+from tests.test_telegram_bot import _give_consent, _make_callback, _make_message, _valid_sized_jpeg_bytes
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MODEL_PATH = PROJECT_ROOT / "models" / "face_landmarker.task"
@@ -130,8 +130,9 @@ def _ok_photo(view):
     )
 
 
-def test_restart_during_inflight_analysis_does_not_wipe_newer_session(sessions, extractor_lock, monkeypatch):
+def test_restart_during_inflight_analysis_does_not_wipe_newer_session(sessions, extractor_lock, monkeypatch, db_path):
     user_id = 900
+    _give_consent(db_path, user_id)
     session = sessions.get_or_create(user_id)
     session.state = UserState.WAITING_FOR_PROFILE
     session.front_image = np.zeros((5, 5, 3), dtype=np.uint8)
@@ -161,7 +162,7 @@ def test_restart_during_inflight_analysis_does_not_wipe_newer_session(sessions, 
 
         # concurrent /restart for the SAME user while the above is still running
         restart_msg = _make_message(user_id)
-        await handlers.cmd_restart(restart_msg, sessions)
+        await handlers.cmd_restart(restart_msg, sessions, db_path)
         new_session = sessions.get(user_id)
         new_session.front_image = np.ones((5, 5, 3), dtype=np.uint8)
         new_session.state = UserState.WAITING_FOR_PROFILE
@@ -178,15 +179,24 @@ def test_restart_during_inflight_analysis_does_not_wipe_newer_session(sessions, 
     assert final_session.state == UserState.WAITING_FOR_PROFILE
 
 
-def test_weird_sequence_start_photo_restart_photo_cancel_photo_start(sessions, extractor_lock, monkeypatch):
+def test_weird_sequence_start_photo_restart_photo_cancel_photo_start(sessions, extractor_lock, monkeypatch, db_path):
     """/start -> photo -> /restart -> photo -> /cancel -> photo -> /start,
     per Phase 15 sec.4's explicit example -- must never crash and must
     leave the session in a sane, non-stale state at every step."""
     user_id = 901
+    _give_consent(db_path, user_id)
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=empty_result(front_photo=_ok_photo("front"))))
 
     m1 = _make_message(user_id)
-    asyncio.run(handlers.cmd_start(m1, sessions))
+    asyncio.run(handlers.cmd_start(m1, sessions, db_path))
+    # cmd_start itself only greets + resets -- it does not check consent
+    # (that happens once the user taps "Начать оценку", cb_start_analysis,
+    # or /restart's _consent_or_sex_prompt) -- see session.py's
+    # Session.state default.
+    assert sessions.get(user_id).state == UserState.WAITING_FOR_CONSENT
+
+    consent_cb1 = _make_callback(user_id, "consent:agree")
+    asyncio.run(handlers.cb_consent_agree(consent_cb1, sessions, db_path))
     assert sessions.get(user_id).state == UserState.WAITING_FOR_SEX
 
     sex_cb1 = _make_callback(user_id, "sex:male")
@@ -198,7 +208,7 @@ def test_weird_sequence_start_photo_restart_photo_cancel_photo_start(sessions, e
     assert sessions.get(user_id).state == UserState.WAITING_FOR_PROFILE
 
     m3 = _make_message(user_id)
-    asyncio.run(handlers.cmd_restart(m3, sessions))
+    asyncio.run(handlers.cmd_restart(m3, sessions, db_path))
     assert sessions.get(user_id).state == UserState.WAITING_FOR_SEX
     assert sessions.get(user_id).front_image is None
 
@@ -215,7 +225,13 @@ def test_weird_sequence_start_photo_restart_photo_cancel_photo_start(sessions, e
     assert sessions.get(user_id) is None
 
     m6 = _make_message(user_id, photo_bytes=_valid_sized_jpeg_bytes())
-    asyncio.run(handlers.handle_photo(m6, sessions, extractor=object(), extractor_lock=extractor_lock, db_path="irrelevant.db"))
+    # A brand-new (post-/cancel) session defaults to WAITING_FOR_CONSENT,
+    # but this user's consent is already on file in db_path (given via
+    # _give_consent above) -- handle_photo's fast-forward check (see
+    # handlers._fast_forward_past_consent_if_already_given) advances it
+    # straight to WAITING_FOR_SEX without a real DB, "irrelevant.db" no
+    # longer works here now that the consent check is real.
+    asyncio.run(handlers.handle_photo(m6, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
     # a brand-new session (post-/cancel) asks for sex first, same as any fresh session
     assert sessions.get(user_id).state == UserState.WAITING_FOR_SEX
 
@@ -226,7 +242,7 @@ def test_weird_sequence_start_photo_restart_photo_cancel_photo_start(sessions, e
     assert sessions.get(user_id).state == UserState.WAITING_FOR_PROFILE  # treated as a fresh front photo
 
     m7 = _make_message(user_id)
-    asyncio.run(handlers.cmd_start(m7, sessions))
+    asyncio.run(handlers.cmd_start(m7, sessions, db_path))
     # idempotent /start with a front_image already present -> resume prompt, no data lost
     assert sessions.get(user_id).front_image is not None
     # Phase 19: cmd_start now sends a second message with the persistent
@@ -446,7 +462,14 @@ def test_real_photo_full_chain_analyze_history_recommendations_comparison(db_pat
 
             # 6) reload -> recommendations (no re-analysis)
             reloaded_result, reloaded_recommendations = asyncio.run(build_saved_recommendations(db_path, 555, older_id))
-            assert reloaded_result == result
+            # Pre-launch privacy fix: save_analysis_to_history strips
+            # front_image/profile_image before persisting (see
+            # services._strip_embedded_images) -- the reloaded result is
+            # otherwise identical to the fresh in-memory `result`, just
+            # without the embedded photos.
+            assert dataclasses.replace(reloaded_result, front_image=result.front_image, profile_image=result.profile_image) == result
+            assert reloaded_result.front_image is None
+            assert reloaded_result.profile_image is None
             assert reloaded_recommendations == fresh_recommendations
             reload_rec_pdf = tmp_path / "reload_recommendations.pdf"
             asyncio.run(render_recommendations_pdf(reloaded_result, reloaded_recommendations, reload_rec_pdf))

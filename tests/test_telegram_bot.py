@@ -38,6 +38,15 @@ from telegram_bot.session import SessionManager
 from telegram_bot.states import UserState
 from tests._presentation_fixtures import empty_result
 
+
+def _give_consent(db_path: Path, user_id: int) -> None:
+    """Pre-launch privacy requirement: a fresh session now starts at
+    WAITING_FOR_CONSENT, not WAITING_FOR_SEX (see session.py's Session.state
+    default) -- tests that exercise behavior PAST the consent gate use this
+    to seed an on-file consent record first, exactly like a returning user
+    who already agreed in an earlier session."""
+    history.record_consent(db_path, user_id, policy_version=handlers.CONSENT_POLICY_VERSION)
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MODEL_PATH = PROJECT_ROOT / "models" / "face_landmarker.task"
 PHOTOS_DIR = PROJECT_ROOT / "test_photos"
@@ -193,21 +202,61 @@ def db_path(tmp_path) -> Path:
 # build_analysis_result docstring for the product decision behind this.
 # ---------------------------------------------------------------------------
 
-def test_fresh_session_starts_at_waiting_for_sex(sessions):
-    assert sessions.get_or_create(200).state == UserState.WAITING_FOR_SEX
+def test_fresh_session_starts_at_waiting_for_consent(sessions):
+    """Pre-launch privacy requirement: consent now comes before even the sex
+    prompt -- see session.py's Session.state default and
+    handlers._consent_or_sex_prompt."""
+    assert sessions.get_or_create(200).state == UserState.WAITING_FOR_CONSENT
 
 
-def test_start_analysis_button_asks_for_sex(sessions):
+def test_start_analysis_button_asks_for_consent_when_none_on_file(sessions, db_path):
     callback = _make_callback(201, CB_START_ANALYSIS)
-    asyncio.run(handlers.cb_start_analysis(callback, sessions))
+    asyncio.run(handlers.cb_start_analysis(callback, sessions, db_path))
+
+    text, kwargs = callback.message.answer.call_args[0][0], callback.message.answer.call_args[1]
+    assert text == handlers.CONSENT_TEXT
+    assert kwargs.get("reply_markup") is not None
+    assert sessions.get(201).state == UserState.WAITING_FOR_CONSENT
+
+
+def test_start_analysis_button_skips_consent_when_already_given(sessions, db_path):
+    _give_consent(db_path, 2011)
+    callback = _make_callback(2011, CB_START_ANALYSIS)
+    asyncio.run(handlers.cb_start_analysis(callback, sessions, db_path))
 
     text, kwargs = callback.message.answer.call_args[0][0], callback.message.answer.call_args[1]
     assert text == handlers.SEX_PROMPT_TEXT
     assert kwargs.get("reply_markup") is not None
-    assert sessions.get(201).state == UserState.WAITING_FOR_SEX
+    assert sessions.get(2011).state == UserState.WAITING_FOR_SEX
+
+
+def test_consent_agree_records_consent_and_moves_to_waiting_for_sex(sessions, db_path):
+    callback = _make_callback(2012, "consent:agree")
+    asyncio.run(handlers.cb_consent_agree(callback, sessions, db_path))
+
+    session = sessions.get(2012)
+    assert session.state == UserState.WAITING_FOR_SEX
+    assert callback.message.answer.call_args[0][0] == handlers.SEX_PROMPT_TEXT
+    assert history.has_given_consent(db_path, 2012, current_policy_version=handlers.CONSENT_POLICY_VERSION)
+
+
+def test_stale_consent_button_tap_does_not_rewrite_a_past_consent_session(sessions, db_path):
+    session = sessions.get_or_create(2013)
+    session.state = UserState.WAITING_FOR_SEX  # already past consent
+
+    callback = _make_callback(2013, "consent:agree")
+    asyncio.run(handlers.cb_consent_agree(callback, sessions, db_path))
+
+    assert sessions.get(2013).state == UserState.WAITING_FOR_SEX
+    callback.message.answer.assert_not_awaited()
 
 
 def test_cb_sex_male_records_sex_and_moves_to_waiting_for_front(sessions):
+    # A fresh session now defaults to WAITING_FOR_CONSENT (pre-launch
+    # privacy requirement) -- this test targets the SEX step specifically,
+    # so it starts the session past consent, same as a user who already
+    # agreed (via cb_consent_agree) earlier in the same conversation.
+    sessions.get_or_create(202).state = UserState.WAITING_FOR_SEX
     callback = _make_callback(202, CB_SEX_MALE)
     asyncio.run(handlers.cb_sex_male(callback, sessions))
 
@@ -218,6 +267,7 @@ def test_cb_sex_male_records_sex_and_moves_to_waiting_for_front(sessions):
 
 
 def test_cb_sex_female_records_sex_and_moves_to_waiting_for_front(sessions):
+    sessions.get_or_create(203).state = UserState.WAITING_FOR_SEX
     callback = _make_callback(203, CB_SEX_FEMALE)
     asyncio.run(handlers.cb_sex_female(callback, sessions))
 
@@ -244,9 +294,22 @@ def test_stale_sex_button_tap_does_not_rewrite_an_in_progress_session(sessions):
     callback.message.answer.assert_not_awaited()
 
 
+def test_photo_sent_before_consent_answered_asks_for_consent(sessions, extractor_lock, db_path, monkeypatch):
+    run_analysis_mock = AsyncMock()
+    monkeypatch.setattr(handlers, "run_analysis", run_analysis_mock)
+    message = _make_message(2050, photo_bytes=_valid_sized_jpeg_bytes())
+
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+
+    run_analysis_mock.assert_not_awaited()
+    assert message.answer.call_args[0][0] == handlers.CONSENT_TEXT
+    assert sessions.get(2050).state == UserState.WAITING_FOR_CONSENT
+
+
 def test_photo_sent_before_sex_answered_asks_for_sex_instead_of_processing(sessions, extractor_lock, db_path, monkeypatch):
     run_analysis_mock = AsyncMock()
     monkeypatch.setattr(handlers, "run_analysis", run_analysis_mock)
+    sessions.get_or_create(205).state = UserState.WAITING_FOR_SEX
     message = _make_message(205, photo_bytes=_valid_sized_jpeg_bytes())
 
     asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
@@ -259,6 +322,7 @@ def test_photo_sent_before_sex_answered_asks_for_sex_instead_of_processing(sessi
 def test_document_sent_before_sex_answered_asks_for_sex_instead_of_processing(sessions, extractor_lock, db_path, monkeypatch):
     run_analysis_mock = AsyncMock()
     monkeypatch.setattr(handlers, "run_analysis", run_analysis_mock)
+    sessions.get_or_create(206).state = UserState.WAITING_FOR_SEX
     message = _make_document_message(206, document_bytes=_valid_sized_jpeg_bytes())
 
     asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
@@ -268,9 +332,21 @@ def test_document_sent_before_sex_answered_asks_for_sex_instead_of_processing(se
     assert sessions.get(206).state == UserState.WAITING_FOR_SEX
 
 
+def test_resume_prompt_for_waiting_for_consent_shows_consent_keyboard(sessions):
+    session = sessions.get_or_create(2071)
+    assert session.state == UserState.WAITING_FOR_CONSENT
+    callback = _make_callback(2071, CB_RESUME)
+
+    asyncio.run(handlers.cb_resume(callback, sessions))
+
+    text, kwargs = callback.message.answer.call_args[0][0], callback.message.answer.call_args[1]
+    assert text == handlers.CONSENT_TEXT
+    assert kwargs.get("reply_markup") is not None
+
+
 def test_resume_prompt_for_waiting_for_sex_shows_sex_keyboard(sessions):
     session = sessions.get_or_create(207)
-    assert session.state == UserState.WAITING_FOR_SEX
+    session.state = UserState.WAITING_FOR_SEX
     callback = _make_callback(207, CB_RESUME)
 
     asyncio.run(handlers.cb_resume(callback, sessions))
@@ -287,6 +363,7 @@ def test_sex_selected_is_forwarded_into_run_analysis(sessions, extractor_lock, d
     run_analysis_mock = AsyncMock(return_value=_fake_result(front_ok=True))
     monkeypatch.setattr(handlers, "run_analysis", run_analysis_mock)
 
+    sessions.get_or_create(208).state = UserState.WAITING_FOR_SEX
     sex_callback = _make_callback(208, CB_SEX_FEMALE)
     asyncio.run(handlers.cb_sex_female(sex_callback, sessions))
 
@@ -301,9 +378,9 @@ def test_sex_selected_is_forwarded_into_run_analysis(sessions, extractor_lock, d
 # /start -- greeting, idempotent resume
 # ---------------------------------------------------------------------------
 
-def test_start_resets_session_and_sends_greeting(sessions):
+def test_start_resets_session_and_sends_greeting(sessions, db_path):
     message = _make_message(1)
-    asyncio.run(handlers.cmd_start(message, sessions))
+    asyncio.run(handlers.cmd_start(message, sessions, db_path))
     # Phase 19: cmd_start now sends a SECOND message carrying the persistent
     # menu keyboard (a single sendMessage can't attach both the inline
     # "Начать анализ" button and a ReplyKeyboardMarkup) -- see
@@ -317,20 +394,20 @@ def test_start_resets_session_and_sends_greeting(sessions):
     menu_text, menu_kwargs = message.answer.call_args_list[1][0][0], message.answer.call_args_list[1][1]
     assert menu_text == handlers.MAIN_MENU_HINT_TEXT
     assert menu_kwargs.get("reply_markup") is not None
-    # A fresh session asks sex before anything else -- see
-    # telegram_bot/session.py's Session.state default and
-    # cv_pipeline/presentation.py's build_analysis_result docstring for why
-    # (self-report replaced the removed Phase 27 geometric auto-classifier).
-    assert sessions.get(1).state == UserState.WAITING_FOR_SEX
+    # A fresh session with no on-file consent stays at WAITING_FOR_CONSENT
+    # -- cmd_start itself does not advance past the consent gate, that only
+    # happens once the user taps "Начать оценку" (cb_start_analysis) --
+    # see telegram_bot/session.py's Session.state default.
+    assert sessions.get(1).state == UserState.WAITING_FOR_CONSENT
 
 
-def test_start_is_idempotent_when_front_already_submitted(sessions):
+def test_start_is_idempotent_when_front_already_submitted(sessions, db_path):
     session = sessions.get_or_create(2)
     session.state = UserState.WAITING_FOR_PROFILE
     session.front_image = np.zeros((5, 5, 3), dtype=np.uint8)
 
     message = _make_message(2)
-    asyncio.run(handlers.cmd_start(message, sessions))
+    asyncio.run(handlers.cmd_start(message, sessions, db_path))
 
     assert message.answer.await_count == 2
     text, kwargs = message.answer.call_args_list[0][0][0], message.answer.call_args_list[0][1]
@@ -340,11 +417,11 @@ def test_start_is_idempotent_when_front_already_submitted(sessions):
     assert sessions.get(2).front_image is not None
 
 
-def test_start_without_front_image_resets_normally(sessions):
+def test_start_without_front_image_resets_normally(sessions, db_path):
     session = sessions.get_or_create(3)
     session.state = UserState.WAITING_FOR_FRONT  # no front_image yet -- nothing "in progress"
     message = _make_message(3)
-    asyncio.run(handlers.cmd_start(message, sessions))
+    asyncio.run(handlers.cmd_start(message, sessions, db_path))
     assert message.answer.call_args_list[0][0][0] == handlers.START_TEXT
 
 
@@ -375,15 +452,16 @@ def test_menu_help_button_sends_the_same_help_text():
     assert message.answer.call_args[0][0] == handlers.HELP_TEXT
 
 
-def test_menu_new_analysis_button_resets_session_like_restart(sessions):
+def test_menu_new_analysis_button_resets_session_like_restart(sessions, db_path):
     from telegram_bot.keyboards import MENU_NEW_ANALYSIS_TEXT
 
+    _give_consent(db_path, 42)
     session = sessions.get_or_create(42)
     session.state = UserState.WAITING_FOR_PROFILE
     session.front_image = np.zeros((5, 5, 3), dtype=np.uint8)
 
     message = _make_message(42, text=MENU_NEW_ANALYSIS_TEXT)
-    asyncio.run(handlers.menu_new_analysis(message, sessions))
+    asyncio.run(handlers.menu_new_analysis(message, sessions, db_path))
 
     # cmd_restart now sends RESTART_TEXT followed by the sex prompt -- see
     # handlers.cmd_restart.
@@ -428,13 +506,14 @@ def test_menu_compare_button_shows_step1_with_enough_analyses(db_path, sessions)
 # /restart, /cancel
 # ---------------------------------------------------------------------------
 
-def test_restart_clears_and_resets_session(sessions):
+def test_restart_clears_and_resets_session(sessions, db_path):
+    _give_consent(db_path, 4)
     session = sessions.get_or_create(4)
     session.state = UserState.WAITING_FOR_PROFILE
     session.front_image = np.zeros((5, 5, 3), dtype=np.uint8)
 
     message = _make_message(4)
-    asyncio.run(handlers.cmd_restart(message, sessions))
+    asyncio.run(handlers.cmd_restart(message, sessions, db_path))
 
     assert message.answer.call_args_list[0][0][0] == handlers.RESTART_TEXT
     assert message.answer.call_args_list[1][0][0] == handlers.SEX_PROMPT_TEXT
@@ -461,13 +540,14 @@ def test_cancel_clears_session_entirely(sessions):
 # Inline buttons
 # ---------------------------------------------------------------------------
 
-def test_callback_restart_resets_session(sessions):
+def test_callback_restart_resets_session(sessions, db_path):
+    _give_consent(db_path, 6)
     session = sessions.get_or_create(6)
     session.state = UserState.WAITING_FOR_PROFILE
     session.front_image = np.zeros((5, 5, 3), dtype=np.uint8)
     callback = _make_callback(6, CB_RESTART)
 
-    asyncio.run(handlers.cb_restart(callback, sessions))
+    asyncio.run(handlers.cb_restart(callback, sessions, db_path))
 
     callback.answer.assert_awaited_once()
     assert sessions.get(6).state == UserState.WAITING_FOR_SEX
@@ -1305,7 +1385,11 @@ def test_full_telegram_conversation_start_to_html(tmp_path, db_path, monkeypatch
     with FaceLandmarkExtractor() as extractor:
         user_id = 777
         m0 = _make_message(user_id)
-        asyncio.run(handlers.cmd_start(m0, sessions))
+        asyncio.run(handlers.cmd_start(m0, sessions, db_path))
+        assert sessions.get(user_id).state == UserState.WAITING_FOR_CONSENT
+
+        consent_callback = _make_callback(user_id, "consent:agree")
+        asyncio.run(handlers.cb_consent_agree(consent_callback, sessions, db_path))
         assert sessions.get(user_id).state == UserState.WAITING_FOR_SEX
 
         sex_callback = _make_callback(user_id, CB_SEX_MALE)

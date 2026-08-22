@@ -6,6 +6,14 @@
 # (telegram_bot/history.py::init_db), never something to check in.
 data/
 
+# Pre-launch deployment: deploy/backup_db.sh's default BACKUP_DIR
+# (/opt/botmaxxer/backups) sits INSIDE the git working tree on a real
+# deploy (git clone target == the backup script's parent directory) --
+# without this, backups show up as untracked files forever, and a careless
+# `git clean -f`/`git add -A` on the server could touch real user-data
+# backups. Never something to check in, same reasoning as data/ above.
+backups/
+
 # Python
 __pycache__/
 *.pyc

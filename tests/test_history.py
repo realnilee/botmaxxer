@@ -5,11 +5,26 @@ docs/06_face_engine_redesign.md sec.24.
 """
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import pytest
 
-from telegram_bot.history import AnalysisRecord, count_analyses, delete_analysis, get_analysis, init_db, list_analyses, save_analysis
+from telegram_bot.history import (
+    AnalysisRecord,
+    ConsentRecord,
+    count_analyses,
+    delete_all_analyses,
+    delete_analysis,
+    delete_consent,
+    get_analysis,
+    get_consent,
+    has_given_consent,
+    init_db,
+    list_analyses,
+    record_consent,
+    save_analysis,
+)
 
 
 def _save(db_path: Path, user_id: int, *, score: float = 70.0, tier: str = "average", front: bool = True, profile: bool = False, payload: str = "{}") -> int:
@@ -30,6 +45,20 @@ def test_init_db_creates_parent_directory_and_is_idempotent(tmp_path):
     assert db_path.exists()
     init_db(db_path)  # must not raise on a second call
     assert count_analyses(db_path, 1) == 0
+
+
+def test_db_uses_wal_journal_mode(tmp_path):
+    """Pre-launch deployment hardening: readers must not block on a
+    concurrent writer (and vice versa) -- see telegram_bot/history.py's
+    _connect docstring."""
+    db_path = tmp_path / "db.sqlite3"
+    init_db(db_path)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+        assert mode.lower() == "wal"
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -164,3 +193,105 @@ def test_get_and_delete_indistinguishable_for_wrong_owner_vs_missing_id(tmp_path
 
     assert get_analysis(db_path, 2, real_id) == get_analysis(db_path, 2, real_id + 10_000) == None  # noqa: E711
     assert delete_analysis(db_path, 2, real_id) == delete_analysis(db_path, 2, real_id + 10_000) == False  # noqa: E712
+
+
+# ---------------------------------------------------------------------------
+# delete_all_analyses -- "delete my data" support
+# ---------------------------------------------------------------------------
+
+
+def test_delete_all_analyses_removes_only_that_users_rows(tmp_path):
+    db_path = tmp_path / "db.sqlite3"
+    init_db(db_path)
+    for _ in range(3):
+        _save(db_path, 1)
+    other_id = _save(db_path, 2)
+
+    removed = delete_all_analyses(db_path, 1)
+
+    assert removed == 3
+    assert count_analyses(db_path, 1) == 0
+    assert count_analyses(db_path, 2) == 1
+    assert get_analysis(db_path, 2, other_id) is not None
+
+
+def test_delete_all_analyses_no_rows_returns_zero(tmp_path):
+    db_path = tmp_path / "db.sqlite3"
+    init_db(db_path)
+    assert delete_all_analyses(db_path, 1) == 0
+
+
+# ---------------------------------------------------------------------------
+# Consent (pre-launch privacy/consent gate)
+# ---------------------------------------------------------------------------
+
+
+def test_get_consent_returns_none_when_never_recorded(tmp_path):
+    db_path = tmp_path / "db.sqlite3"
+    init_db(db_path)
+    assert get_consent(db_path, 1) is None
+
+
+def test_record_consent_then_get_consent_round_trips(tmp_path):
+    db_path = tmp_path / "db.sqlite3"
+    init_db(db_path)
+    record_consent(db_path, 1, policy_version="1")
+
+    record = get_consent(db_path, 1)
+    assert isinstance(record, ConsentRecord)
+    assert record.telegram_user_id == 1
+    assert record.consent_given is True
+    assert record.policy_version == "1"
+    assert record.consent_timestamp  # non-empty
+
+
+def test_record_consent_is_idempotent_upsert(tmp_path):
+    """A second record_consent call for the same user overwrites, doesn't
+    duplicate -- no consent audit trail is kept (see record_consent's own
+    docstring for why)."""
+    db_path = tmp_path / "db.sqlite3"
+    init_db(db_path)
+    record_consent(db_path, 1, policy_version="1")
+    record_consent(db_path, 1, policy_version="2")
+
+    record = get_consent(db_path, 1)
+    assert record.policy_version == "2"
+
+
+def test_has_given_consent_true_only_for_matching_policy_version(tmp_path):
+    db_path = tmp_path / "db.sqlite3"
+    init_db(db_path)
+    record_consent(db_path, 1, policy_version="1")
+
+    assert has_given_consent(db_path, 1, current_policy_version="1") is True
+    assert has_given_consent(db_path, 1, current_policy_version="2") is False
+
+
+def test_has_given_consent_false_when_never_recorded(tmp_path):
+    db_path = tmp_path / "db.sqlite3"
+    init_db(db_path)
+    assert has_given_consent(db_path, 1, current_policy_version="1") is False
+
+
+def test_delete_consent_removes_the_record(tmp_path):
+    db_path = tmp_path / "db.sqlite3"
+    init_db(db_path)
+    record_consent(db_path, 1, policy_version="1")
+
+    assert delete_consent(db_path, 1) is True
+    assert get_consent(db_path, 1) is None
+
+
+def test_delete_consent_for_a_user_with_none_returns_false(tmp_path):
+    db_path = tmp_path / "db.sqlite3"
+    init_db(db_path)
+    assert delete_consent(db_path, 1) is False
+
+
+def test_consent_is_isolated_per_user(tmp_path):
+    db_path = tmp_path / "db.sqlite3"
+    init_db(db_path)
+    record_consent(db_path, 1, policy_version="1")
+
+    assert has_given_consent(db_path, 1, current_policy_version="1") is True
+    assert has_given_consent(db_path, 2, current_policy_version="1") is False

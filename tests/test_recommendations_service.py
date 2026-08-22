@@ -101,7 +101,11 @@ def test_build_saved_recommendations_returns_result_and_recommendations(db_path)
 
     restored_result, recommendations = asyncio.run(build_saved_recommendations(db_path, 1, analysis_id))
 
-    assert restored_result == original
+    # Pre-launch privacy fix: save_analysis_to_history strips front_image/
+    # profile_image before persisting -- see
+    # telegram_bot.services._strip_embedded_images. Everything else
+    # round-trips exactly.
+    assert restored_result == dataclasses.replace(original, front_image=None, profile_image=None)
     assert isinstance(recommendations, RecommendationResult)
 
 

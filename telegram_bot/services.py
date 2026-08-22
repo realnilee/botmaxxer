@@ -22,6 +22,7 @@ already own the analyze_face()/PdfReportRenderer boundary.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from pathlib import Path
 from typing import Optional
@@ -130,6 +131,26 @@ def format_rejection_message(photo: PhotoMetadata) -> str:
     )
 
 
+# Pre-launch hardening: process-wide counter of callers currently INSIDE
+# run_analysis's `async with extractor_lock` block or waiting to enter it --
+# lets handlers.py tell a user "N people ahead of you" instead of silently
+# blocking, without changing the lock's actual serialization semantics
+# (still exactly one analyze_face call at a time -- see run_analysis's own
+# docstring for why). Deliberately a plain module-level int, not something
+# fancier: this whole module already assumes a single asyncio event loop
+# (see SessionManager's docstring for the same reasoning), so no additional
+# locking is needed to keep the increment/decrement safe -- both happen
+# between awaits on that one loop.
+_analysis_queue_depth = 0
+
+
+def current_analysis_queue_depth() -> int:
+    """How many run_analysis calls are currently queued or running. Used by
+    handlers.py to decide whether to show a queue-position hint -- a depth
+    of 1 means "just me, no one ahead", so no message is needed."""
+    return _analysis_queue_depth
+
+
 async def run_analysis(
     front: np.ndarray,
     profile: Optional[np.ndarray],
@@ -153,6 +174,18 @@ async def run_analysis(
     analyze_face call (and therefore only one caller of either extractor)
     runs at a time.
 
+    Pre-launch audit (deployment readiness, sec. queue): kept as a single
+    global lock rather than a Semaphore(N>1) -- this host has only 2 CPU
+    cores, and MediaPipe's .detect() is itself CPU-bound, so N genuinely
+    concurrent analyses would mostly just contend for the same 2 cores
+    while adding real memory/latency variance, not add real throughput.
+    Choosing a semaphore size without measuring actual peak RSS per
+    analysis was explicitly out of scope for this pass -- see the
+    "known risks" section of the deployment writeup. The queue-depth
+    counter above is the mitigation for this pass: users waiting behind
+    someone else's analysis get an honest "N ahead of you" instead of a
+    silent multi-second hang.
+
     `embed_images` (Phase 11): forwarded to analyze_face's own
     default-False, backward-compatible parameter -- see cv_pipeline/analyze.py.
     The Telegram report flow sets this True (the resulting photo never
@@ -167,11 +200,16 @@ async def run_analysis(
     any way beyond passing None through when the caller has none yet (e.g.
     handlers.py's front-only quality pre-check runs before the sex prompt
     was ever answered in some code paths)."""
-    async with extractor_lock:
-        return await asyncio.to_thread(
-            analyze_face, front, profile, extractor=extractor,
-            profile_fallback_extractor=profile_fallback_extractor, embed_images=embed_images, sex=sex,
-        )
+    global _analysis_queue_depth
+    _analysis_queue_depth += 1
+    try:
+        async with extractor_lock:
+            return await asyncio.to_thread(
+                analyze_face, front, profile, extractor=extractor,
+                profile_fallback_extractor=profile_fallback_extractor, embed_images=embed_images, sex=sex,
+            )
+    finally:
+        _analysis_queue_depth -= 1
 
 
 async def render_pdf(result: AnalysisResult, output_path: Path) -> Path:
@@ -230,11 +268,44 @@ def _history_metadata(result: AnalysisResult) -> dict:
     )
 
 
+def _strip_embedded_images(result: AnalysisResult) -> AnalysisResult:
+    """Privacy fix (pre-launch audit finding): AnalysisResult.front_image/
+    profile_image carry the user's actual uploaded photo as a base64 data
+    URI (see EmbeddedImage) so the ONE freshly-generated HTML report can
+    show it. Persisting that same object to history would mean the user's
+    face photo lives forever in analyses.sqlite3 -- never the intent (see
+    EmbeddedImage's own "the pipeline does not retain photos after
+    processing" docstring), just a bug: save_analysis_to_history used to
+    serialize the caller's `result` as-is, images included.
+
+    Only the two image fields are cleared; everything else (metrics, PSL,
+    findings, annotations -- which carry coordinates, not pixels) is kept
+    unchanged, so a reopened historical report renders exactly as it does
+    today for any analysis where a photo was never embedded in the first
+    place (e.g. front-only reports already fall back to the schematic,
+    coordinate-only diagram for missing views -- see
+    cv_pipeline/html_report.py::build_html's image_for helper). No new
+    fallback path is introduced here, an existing one is simply now also
+    used for the photo-derived visualization on every REOPENED report."""
+    if result.front_image is None and result.profile_image is None:
+        return result
+    return dataclasses.replace(result, front_image=None, profile_image=None)
+
+
 async def save_analysis_to_history(db_path: Path, telegram_user_id: int, result: AnalysisResult) -> int:
     """Only ever called by handlers._finalize AFTER a successful (non-
     rejected) analysis -- a rejected/incomplete result never reaches this
-    function, so no rejected analysis is ever persisted (Phase 12 sec.11)."""
-    result_json = analysis_result_to_json(result)
+    function, so no rejected analysis is ever persisted (Phase 12 sec.11).
+
+    The ORIGINAL `result` (images included, if the caller passed
+    embed_images=True to run_analysis) is used for `_history_metadata`
+    (front_available/profile_available reflect whether a photo was
+    successfully analyzed, not whether it's stored) but NEVER serialized
+    as-is -- what actually goes into result_json is always the
+    image-stripped copy from _strip_embedded_images. See that function's
+    docstring."""
+    storable_result = _strip_embedded_images(result)
+    result_json = analysis_result_to_json(storable_result)
     meta = _history_metadata(result)
     analysis_id = await asyncio.to_thread(history.save_analysis, db_path, telegram_user_id, result_json=result_json, **meta)
     logger.info("event=history_saved user_id=%s analysis_id=%s", telegram_user_id, analysis_id)

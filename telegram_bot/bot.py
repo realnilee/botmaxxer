@@ -21,6 +21,7 @@ from cv_pipeline.landmarks import FaceLandmarkExtractor
 from telegram_bot.config import DATABASE_PATH, require_token
 from telegram_bot.handlers import router
 from telegram_bot.history import init_db
+from telegram_bot.ratelimit import RateLimiter
 from telegram_bot.session import SessionManager
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,7 @@ _BOT_COMMANDS = [
     BotCommand(command="history", description="📚 Мои оценки"),
     BotCommand(command="compare", description="📊 Сравнить оценки"),
     BotCommand(command="help", description="❓ Помощь"),
+    BotCommand(command="privacy", description="🔒 Конфиденциальность"),
     BotCommand(command="restart", description="🔄 Начать заново"),
     BotCommand(command="cancel", description="❌ Отменить"),
 ]
@@ -114,6 +116,14 @@ async def main() -> None:
         dispatcher["extractor_lock"] = asyncio.Lock()
         dispatcher["sessions"] = SessionManager()
         dispatcher["db_path"] = DATABASE_PATH
+        # Pre-launch hardening: general message limiter (20 messages / 10s
+        # per user -- generous enough for normal use, e.g. mashing through
+        # history pagination, but stops a deliberate flood) and a much
+        # stricter analysis limiter (5 full analyses / 60s per user -- the
+        # expensive MediaPipe path, see telegram_bot/ratelimit.py's module
+        # docstring). Both in-memory, both reset on restart.
+        dispatcher["message_rate_limiter"] = RateLimiter(max_events=20, window_seconds=10.0)
+        dispatcher["analysis_rate_limiter"] = RateLimiter(max_events=5, window_seconds=60.0)
 
         logger.info("event=bot_starting")
         try:

@@ -25,10 +25,14 @@ from cv_pipeline.landmarks import FaceLandmarkExtractor
 from cv_pipeline.presentation_types import AnalysisResult, PhotoMetadata
 from cv_pipeline.recommendations import RecommendationResult
 from telegram_bot.comparison import ComparisonResult
+from telegram_bot import history
 from telegram_bot.history import AnalysisRecord
 from telegram_bot.keyboards import (
     CB_ADD_PROFILE,
+    CB_CONSENT_AGREE,
     CB_CONTINUE_FRONT_ONLY,
+    CB_DELETE_ALL_NO,
+    CB_DELETE_ALL_YES,
     CB_HISTORY_COMPARE_CANCEL,
     CB_HISTORY_COMPARE_START,
     CB_HISTORY_OPEN,
@@ -43,6 +47,8 @@ from telegram_bot.keyboards import (
     MENU_HISTORY_TEXT,
     MENU_NEW_ANALYSIS_TEXT,
     cancel_keyboard,
+    consent_keyboard,
+    delete_all_confirm_keyboard,
     history_compare_select_keyboard,
     history_delete_confirm_keyboard,
     history_entry_keyboard,
@@ -54,6 +60,7 @@ from telegram_bot.keyboards import (
     start_keyboard,
     waiting_for_profile_keyboard,
 )
+from telegram_bot.ratelimit import RateLimiter
 from telegram_bot.services import (
     HISTORY_PAGE_SIZE,
     IdenticalAnalysesError,
@@ -72,6 +79,7 @@ from telegram_bot.services import (
     render_recommendations_pdf,
     render_saved_analysis,
     render_saved_analysis_html,
+    current_analysis_queue_depth,
     run_analysis,
     save_analysis_to_history,
 )
@@ -79,8 +87,34 @@ from cv_pipeline.ru_labels import psl_tier_label_ru
 from telegram_bot.session import Session, SessionManager
 from telegram_bot.states import UserState
 
+# Pre-launch privacy requirement: bump this if PRIVACY_TEXT's substance ever
+# changes in a way that should force existing users to re-consent (a wording
+# typo fix does not need a bump; a change to WHAT is collected/retained
+# does). See telegram_bot/history.py's has_given_consent/record_consent.
+CONSENT_POLICY_VERSION = "1"
+
 logger = logging.getLogger(__name__)
 router = Router(name="looksmax_mvp")
+
+
+@router.message.outer_middleware()
+async def _message_rate_limit_middleware(handler, message: Message, data: dict):
+    """Pre-launch hardening: the GENERAL per-user limiter (see
+    telegram_bot/ratelimit.py), applied as outer middleware so it runs for
+    every message BEFORE any handler-specific logic (including the
+    consent gate) -- a flood of messages from one user is throttled the
+    same way regardless of what state their session is in. `outer_
+    middleware` (not plain `middleware`) so it also covers updates that
+    would otherwise be filtered out before reaching a specific handler,
+    matching how aiogram recommends global rate limiting be implemented.
+    The stricter analysis-specific limiter is separate and checked only at
+    the actual analysis trigger point (_finalize) -- see its own comment."""
+    limiter: Optional[RateLimiter] = data.get("message_rate_limiter")
+    if limiter is not None and message.from_user is not None:
+        if not limiter.allow(message.from_user.id):
+            await message.answer(RATE_LIMITED_TEXT)
+            return None
+    return await handler(message, data)
 
 SUPPORT_USERNAME = "@realnileee"
 SUPPORT_LINE = f"🆘 Поддержка: {SUPPORT_USERNAME}\nЕсли что-то не работает или есть вопросы — напиши в поддержку."
@@ -91,6 +125,46 @@ START_TEXT = (
     "и прислать подробный отчёт.\n\n"
     "Для начала скажи, как к тебе обращаться в отчёте."
 )
+# Pre-launch privacy requirement: shown ONCE per user (per
+# CONSENT_POLICY_VERSION) before the first sex/photo prompt -- see
+# WAITING_FOR_CONSENT handling below and telegram_bot/history.py's
+# consent functions. Kept short and specific (not a wall of legal text) per
+# the explicit "honest, not a hidden formality" instruction -- the fuller
+# explanation lives in PRIVACY_TEXT, reachable any time via /privacy.
+CONSENT_TEXT = (
+    "Прежде чем продолжить, подтверди несколько вещей 🙏\n\n"
+    "Нажимая «Согласен», ты подтверждаешь, что:\n"
+    "1️⃣ тебе есть 18 лет;\n"
+    "2️⃣ ты отправляешь свои собственные фотографии (или у тебя есть право их использовать);\n"
+    "3️⃣ фотографии используются только для проведения оценки;\n"
+    "4️⃣ сами фотографии НЕ сохраняются постоянно — после анализа они удаляются, в истории остаются "
+    "только результаты (оценка, метрики, рекомендации), без исходных фото;\n"
+    "5️⃣ результаты оценки сохраняются в твоей истории — доступны через «Мои оценки»;\n"
+    "6️⃣ ты можешь в любой момент удалить свои сохранённые данные — команда /privacy.\n\n"
+    "Подробности — в любой момент по команде /privacy."
+)
+PRIVACY_TEXT = (
+    "🔒 Конфиденциальность\n\n"
+    "Что НЕ сохраняется:\n"
+    "• сами фотографии — они используются только в момент анализа и для отчёта, который ты получаешь сразу, "
+    "после этого удаляются;\n"
+    "• в истории оценок фото не хранится в каком-либо виде.\n\n"
+    "Что сохраняется в истории:\n"
+    "• результаты оценки — итоговый балл, PSL-уровень, метрики, категории, рекомендации;\n"
+    "• дата оценки и выбранный пол.\n\n"
+    "Для чего используются фото:\n"
+    "• только для проведения текущего анализа и формирования отчёта, который приходит тебе в чат.\n\n"
+    "Как удалить свои данные:\n"
+    "• удалить отдельную оценку — кнопка 🗑 в «Мои оценки»;\n"
+    "• удалить вообще всю историю и согласие — команда /deletemydata.\n\n"
+    f"{SUPPORT_LINE}"
+)
+DELETE_ALL_CONFIRM_TEXT = (
+    "⚠️ Это удалит ВСЮ твою сохранённую историю оценок безвозвратно.\n\n"
+    "Продолжить?"
+)
+DELETE_ALL_DONE_TEXT = "Готово — вся твоя история удалена."
+RATE_LIMITED_TEXT = "Слишком много запросов подряд 🙏\n\nПодожди немного и попробуй снова."
 SEX_PROMPT_TEXT = "Ты мужчина или женщина?"
 # Phase 19 sec.2: sent as a SECOND message right after START_TEXT so the
 # persistent ReplyKeyboardMarkup menu can be attached -- a single
@@ -114,7 +188,8 @@ HELP_TEXT = (
     "PSL-уровень, разбор по категориям и рекомендации — всё в одном HTML-отчёте.\n"
     f"{MENU_HISTORY_TEXT} — история сохраняется и доступна даже после перезапуска бота. Там же можно "
     "открыть или удалить любую сохранённую оценку.\n"
-    f"{MENU_COMPARE_TEXT} — можно сравнить две сохранённые оценки между собой и увидеть, что изменилось.\n\n"
+    f"{MENU_COMPARE_TEXT} — можно сравнить две сохранённые оценки между собой и увидеть, что изменилось.\n"
+    "/privacy — какие данные сохраняются, какие нет, и как их удалить.\n\n"
     "Как фотографироваться:\n"
     "• Анфас — смотри прямо в камеру, лицо полностью в кадре, без сильных фильтров.\n"
     "• Профиль — строго сбоку, максимально чистый ракурс, без волос на лице.\n"
@@ -144,6 +219,7 @@ PROGRESS_ANALYZING = "🧠 Оцениваю лицо..."
 PROGRESS_SCORING = "📊 Рассчитываю показатели..."
 PROGRESS_PDF = "🌐 Формирую отчёт..."
 PROGRESS_DONE = "✅ Готово!"
+QUEUE_POSITION_TEXT = "⏳ Сейчас обрабатываю другие оценки. Впереди тебя: {n}. Скоро дойдёт очередь!"
 
 # Phase 20 sec.5/19: HTML is the ONLY document the Telegram flow sends now
 # -- REPORT_CAPTION/RECOMMENDATIONS_PDF_CAPTION stay defined (still used by
@@ -325,6 +401,8 @@ def _format_recommendations_summary(result: AnalysisResult, recommendations: Rec
 
 
 def _prompt_for_state(session: Session) -> tuple[str, Optional[InlineKeyboardMarkup]]:
+    if session.state == UserState.WAITING_FOR_CONSENT:
+        return CONSENT_TEXT, consent_keyboard()
     if session.state == UserState.WAITING_FOR_SEX:
         return SEX_PROMPT_TEXT, sex_selection_keyboard()
     if session.state == UserState.WAITING_FOR_FRONT:
@@ -383,8 +461,43 @@ async def _safe_edit(message: Message, text: str, reply_markup: Optional[InlineK
 # Commands
 # ---------------------------------------------------------------------------
 
+async def _fast_forward_past_consent_if_already_given(session: Session, db_path: Path, user_id: int) -> bool:
+    """A session sitting at WAITING_FOR_CONSENT is not necessarily a user
+    who has never consented -- /cancel (SessionManager.clear) or a bot
+    restart discards the in-memory Session entirely, so the NEXT session
+    created for a returning, already-consented user also defaults to
+    WAITING_FOR_CONSENT (see session.py). Consent itself is a persisted
+    SQLite fact (telegram_bot.history.has_given_consent/record_consent),
+    so it survives that -- this checks the DB and, if consent is already
+    on file for the current policy version, advances the session straight
+    to WAITING_FOR_SEX without re-prompting. Returns True if the session
+    is now past the gate (caller may proceed), False if the caller must
+    still show the consent prompt."""
+    if history.has_given_consent(db_path, user_id, current_policy_version=CONSENT_POLICY_VERSION):
+        session.state = UserState.WAITING_FOR_SEX
+        return True
+    return False
+
+
+async def _consent_or_sex_prompt(message: Message, sessions: SessionManager, db_path: Path, user_id: int) -> None:
+    """Shared by cmd_start/cmd_restart/cb_restart/cb_start_analysis: a
+    freshly (re)created session's very first prompt is the consent screen
+    UNLESS this user already has an on-file, current-policy-version consent
+    record in SQLite -- a returning user is never asked again. Session.state
+    defaults to WAITING_FOR_CONSENT (see session.py); this function is what
+    actually fast-forwards a consenting-already user's session straight to
+    WAITING_FOR_SEX so the rest of the flow (handle_photo,
+    _dispatch_incoming_image, etc.) doesn't need its own consent check."""
+    session = sessions.get_or_create(user_id)
+    if await _fast_forward_past_consent_if_already_given(session, db_path, user_id):
+        await message.answer(SEX_PROMPT_TEXT, reply_markup=sex_selection_keyboard())
+    else:
+        session.state = UserState.WAITING_FOR_CONSENT
+        await message.answer(CONSENT_TEXT, reply_markup=consent_keyboard())
+
+
 @router.message(CommandStart())
-async def cmd_start(message: Message, sessions: SessionManager) -> None:
+async def cmd_start(message: Message, sessions: SessionManager, db_path: Path) -> None:
     user_id = message.from_user.id
     session = sessions.get(user_id)
     if session is not None and session.front_image is not None:
@@ -402,12 +515,55 @@ async def cmd_start(message: Message, sessions: SessionManager) -> None:
 
 
 @router.message(Command("restart"))
-async def cmd_restart(message: Message, sessions: SessionManager) -> None:
+async def cmd_restart(message: Message, sessions: SessionManager, db_path: Path) -> None:
     user_id = message.from_user.id
     sessions.reset(user_id)
     logger.info("user_id=%s event=restart", user_id)
     await message.answer(RESTART_TEXT)
-    await message.answer(SEX_PROMPT_TEXT, reply_markup=sex_selection_keyboard())
+    await _consent_or_sex_prompt(message, sessions, db_path, user_id)
+
+
+@router.message(Command("privacy"))
+async def cmd_privacy(message: Message) -> None:
+    logger.info("user_id=%s event=privacy_viewed", message.from_user.id)
+    await message.answer(PRIVACY_TEXT)
+
+
+@router.message(Command("deletemydata"))
+async def cmd_delete_my_data(message: Message) -> None:
+    logger.info("user_id=%s event=delete_all_prompt", message.from_user.id)
+    await message.answer(DELETE_ALL_CONFIRM_TEXT, reply_markup=delete_all_confirm_keyboard())
+
+
+@router.callback_query(F.data == CB_DELETE_ALL_YES)
+async def cb_delete_all_yes(callback: CallbackQuery, sessions: SessionManager, db_path: Path) -> None:
+    await callback.answer()
+    user_id = callback.from_user.id
+    deleted_count = await asyncio.to_thread(history.delete_all_analyses, db_path, user_id)
+    await asyncio.to_thread(history.delete_consent, db_path, user_id)
+    sessions.reset(user_id)
+    logger.info("user_id=%s event=delete_all_confirmed deleted_count=%s", user_id, deleted_count)
+    await callback.message.edit_text(DELETE_ALL_DONE_TEXT)
+
+
+@router.callback_query(F.data == CB_DELETE_ALL_NO)
+async def cb_delete_all_no(callback: CallbackQuery) -> None:
+    await callback.answer()
+    logger.info("user_id=%s event=delete_all_cancelled", callback.from_user.id)
+    await callback.message.edit_text(HISTORY_DELETE_CANCELLED_TEXT)
+
+
+@router.callback_query(F.data == CB_CONSENT_AGREE)
+async def cb_consent_agree(callback: CallbackQuery, sessions: SessionManager, db_path: Path) -> None:
+    await callback.answer()
+    user_id = callback.from_user.id
+    session = sessions.get_or_create(user_id)
+    if session.state != UserState.WAITING_FOR_CONSENT:
+        return  # stale/duplicate tap, same guard style as _accept_sex below
+    await asyncio.to_thread(history.record_consent, db_path, user_id, policy_version=CONSENT_POLICY_VERSION)
+    session.state = UserState.WAITING_FOR_SEX
+    logger.info("user_id=%s event=consent_given policy_version=%s", user_id, CONSENT_POLICY_VERSION)
+    await callback.message.answer(SEX_PROMPT_TEXT, reply_markup=sex_selection_keyboard())
 
 
 @router.message(Command("cancel"))
@@ -421,9 +577,12 @@ async def cmd_cancel(message: Message, sessions: SessionManager) -> None:
 @router.message(Command("skip"))
 async def cmd_skip(
     message: Message, sessions: SessionManager, extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock,
-    db_path: Path,
+    db_path: Path, analysis_rate_limiter: Optional[RateLimiter] = None,
 ) -> None:
-    await _continue_front_only(message.from_user.id, message, sessions, extractor, extractor_lock, db_path)
+    await _continue_front_only(
+        message.from_user.id, message, sessions, extractor, extractor_lock, db_path,
+        analysis_rate_limiter=analysis_rate_limiter,
+    )
 
 
 @router.message(Command("history"))
@@ -450,8 +609,8 @@ async def cmd_compare(message: Message, db_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 @router.message(F.text == MENU_NEW_ANALYSIS_TEXT)
-async def menu_new_analysis(message: Message, sessions: SessionManager) -> None:
-    await cmd_restart(message, sessions)
+async def menu_new_analysis(message: Message, sessions: SessionManager, db_path: Path) -> None:
+    await cmd_restart(message, sessions, db_path)
 
 
 @router.message(F.text == MENU_HISTORY_TEXT)
@@ -474,10 +633,9 @@ async def menu_help(message: Message) -> None:
 # ---------------------------------------------------------------------------
 
 @router.callback_query(F.data == CB_START_ANALYSIS)
-async def cb_start_analysis(callback: CallbackQuery, sessions: SessionManager) -> None:
+async def cb_start_analysis(callback: CallbackQuery, sessions: SessionManager, db_path: Path) -> None:
     await callback.answer()
-    sessions.get_or_create(callback.from_user.id)  # session starts at WAITING_FOR_SEX by default
-    await callback.message.answer(SEX_PROMPT_TEXT, reply_markup=sex_selection_keyboard())
+    await _consent_or_sex_prompt(callback.message, sessions, db_path, callback.from_user.id)
 
 
 async def _accept_sex(callback: CallbackQuery, sessions: SessionManager, sex: str) -> None:
@@ -516,13 +674,13 @@ async def cb_resume(callback: CallbackQuery, sessions: SessionManager) -> None:
 
 
 @router.callback_query(F.data == CB_RESTART)
-async def cb_restart(callback: CallbackQuery, sessions: SessionManager) -> None:
+async def cb_restart(callback: CallbackQuery, sessions: SessionManager, db_path: Path) -> None:
     await callback.answer()
     user_id = callback.from_user.id
     sessions.reset(user_id)
     logger.info("user_id=%s event=restart_via_button", user_id)
     await callback.message.answer(RESTART_TEXT)
-    await callback.message.answer(SEX_PROMPT_TEXT, reply_markup=sex_selection_keyboard())
+    await _consent_or_sex_prompt(callback.message, sessions, db_path, user_id)
 
 
 @router.callback_query(F.data == CB_ADD_PROFILE)
@@ -542,10 +700,13 @@ async def cb_retry(callback: CallbackQuery, sessions: SessionManager) -> None:
 @router.callback_query(F.data == CB_CONTINUE_FRONT_ONLY)
 async def cb_continue_front_only(
     callback: CallbackQuery, sessions: SessionManager, extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock,
-    db_path: Path,
+    db_path: Path, analysis_rate_limiter: Optional[RateLimiter] = None,
 ) -> None:
     await callback.answer()
-    await _continue_front_only(callback.from_user.id, callback.message, sessions, extractor, extractor_lock, db_path)
+    await _continue_front_only(
+        callback.from_user.id, callback.message, sessions, extractor, extractor_lock, db_path,
+        analysis_rate_limiter=analysis_rate_limiter,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -865,10 +1026,18 @@ async def _dispatch_incoming_image(
     message: Message, sessions: SessionManager, session: Session, image_bgr: np.ndarray,
     extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock, db_path: Path,
     profile_fallback_extractor: Optional[FaceLandmarkExtractor] = None,
+    analysis_rate_limiter: Optional[RateLimiter] = None,
 ) -> None:
     """Shared front/profile dispatch, identical for a `photo` or `document`
     upload once decoded -- see _download_and_decode's docstring."""
     user_id = message.from_user.id
+    if session.state == UserState.WAITING_FOR_CONSENT:
+        if not await _fast_forward_past_consent_if_already_given(session, db_path, user_id):
+            # Same reasoning as the WAITING_FOR_SEX branch below, one step
+            # earlier in the flow: a photo sent before consent is answered
+            # is never processed -- just re-prompted.
+            await message.answer(CONSENT_TEXT, reply_markup=consent_keyboard())
+            return
     if session.state == UserState.WAITING_FOR_SEX:
         # A user who sends a photo before answering the sex prompt (ignores
         # the buttons, or the prompt scrolled away) still gets asked --
@@ -878,11 +1047,14 @@ async def _dispatch_incoming_image(
         await message.answer(SEX_PROMPT_TEXT, reply_markup=sex_selection_keyboard())
         return
     if session.state == UserState.WAITING_FOR_FRONT:
-        await _handle_front(user_id, message, sessions, session, image_bgr, extractor, extractor_lock)
+        await _handle_front(
+            user_id, message, sessions, session, image_bgr, extractor, extractor_lock,
+            analysis_rate_limiter=analysis_rate_limiter,
+        )
     else:
         await _handle_profile(
             user_id, message, sessions, session, image_bgr, extractor, extractor_lock, db_path,
-            profile_fallback_extractor=profile_fallback_extractor,
+            profile_fallback_extractor=profile_fallback_extractor, analysis_rate_limiter=analysis_rate_limiter,
         )
 
 
@@ -890,6 +1062,7 @@ async def _dispatch_incoming_image(
 async def handle_photo(
     message: Message, sessions: SessionManager, extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock,
     db_path: Path, profile_fallback_extractor: Optional[FaceLandmarkExtractor] = None,
+    analysis_rate_limiter: Optional[RateLimiter] = None,
 ) -> None:
     user_id = message.from_user.id
     session = sessions.get_or_create(user_id)
@@ -897,6 +1070,10 @@ async def handle_photo(
     if session.state == UserState.PROCESSING:
         await message.answer(ALREADY_PROCESSING_TEXT)
         return
+    if session.state == UserState.WAITING_FOR_CONSENT:
+        if not await _fast_forward_past_consent_if_already_given(session, db_path, user_id):
+            await message.answer(CONSENT_TEXT, reply_markup=consent_keyboard())
+            return
     if session.state == UserState.WAITING_FOR_SEX:
         await message.answer(SEX_PROMPT_TEXT, reply_markup=sex_selection_keyboard())
         return
@@ -915,7 +1092,7 @@ async def handle_photo(
 
     await _dispatch_incoming_image(
         message, sessions, session, image_bgr, extractor, extractor_lock, db_path,
-        profile_fallback_extractor=profile_fallback_extractor,
+        profile_fallback_extractor=profile_fallback_extractor, analysis_rate_limiter=analysis_rate_limiter,
     )
 
 
@@ -923,6 +1100,7 @@ async def handle_photo(
 async def handle_document(
     message: Message, sessions: SessionManager, extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock,
     db_path: Path, profile_fallback_extractor: Optional[FaceLandmarkExtractor] = None,
+    analysis_rate_limiter: Optional[RateLimiter] = None,
 ) -> None:
     """Phase 19 sec.13: 📎 'send the original' fallback -- Telegram does not
     recompress a document upload the way it does a `photo`, so this reaches
@@ -936,6 +1114,10 @@ async def handle_document(
     if session.state == UserState.PROCESSING:
         await message.answer(ALREADY_PROCESSING_TEXT)
         return
+    if session.state == UserState.WAITING_FOR_CONSENT:
+        if not await _fast_forward_past_consent_if_already_given(session, db_path, user_id):
+            await message.answer(CONSENT_TEXT, reply_markup=consent_keyboard())
+            return
     if session.state == UserState.WAITING_FOR_SEX:
         await message.answer(SEX_PROMPT_TEXT, reply_markup=sex_selection_keyboard())
         return
@@ -961,7 +1143,7 @@ async def handle_document(
 
     await _dispatch_incoming_image(
         message, sessions, session, image_bgr, extractor, extractor_lock, db_path,
-        profile_fallback_extractor=profile_fallback_extractor,
+        profile_fallback_extractor=profile_fallback_extractor, analysis_rate_limiter=analysis_rate_limiter,
     )
 
 
@@ -977,9 +1159,17 @@ async def handle_other(message: Message) -> None:
 async def _handle_front(
     user_id: int, chat: Message, sessions: SessionManager, session: Session, image_bgr: np.ndarray,
     extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock,
+    analysis_rate_limiter: Optional[RateLimiter] = None,
 ) -> None:
+    if analysis_rate_limiter is not None and not analysis_rate_limiter.allow(user_id):
+        logger.info("user_id=%s event=analysis_rate_limited stage=front", user_id)
+        await chat.answer(RATE_LIMITED_TEXT)
+        return
     session.state = UserState.PROCESSING
     progress = await chat.answer(PROGRESS_QUALITY)
+    queue_ahead = current_analysis_queue_depth()
+    if queue_ahead > 0:
+        await _safe_edit(progress, QUEUE_POSITION_TEXT.format(n=queue_ahead))
     try:
         await _safe_edit(progress, PROGRESS_ANALYZING)
         result = await run_analysis(image_bgr, None, extractor=extractor, extractor_lock=extractor_lock, sex=session.sex)
@@ -1005,16 +1195,17 @@ async def _handle_profile(
     user_id: int, chat: Message, sessions: SessionManager, session: Session, image_bgr: np.ndarray,
     extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock, db_path: Path,
     profile_fallback_extractor: Optional[FaceLandmarkExtractor] = None,
+    analysis_rate_limiter: Optional[RateLimiter] = None,
 ) -> None:
     await _finalize(
         user_id, chat, sessions, session.front_image, image_bgr, extractor, extractor_lock, db_path,
-        profile_fallback_extractor=profile_fallback_extractor,
+        profile_fallback_extractor=profile_fallback_extractor, analysis_rate_limiter=analysis_rate_limiter,
     )
 
 
 async def _continue_front_only(
     user_id: int, chat: Message, sessions: SessionManager, extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock,
-    db_path: Path,
+    db_path: Path, analysis_rate_limiter: Optional[RateLimiter] = None,
 ) -> None:
     session = sessions.get(user_id)
     if session is not None and session.state == UserState.PROCESSING:
@@ -1024,7 +1215,10 @@ async def _continue_front_only(
         await chat.answer(SKIP_NOT_READY_TEXT)
         return
     logger.info("user_id=%s event=continue_front_only", user_id)
-    await _finalize(user_id, chat, sessions, session.front_image, None, extractor, extractor_lock, db_path)
+    await _finalize(
+        user_id, chat, sessions, session.front_image, None, extractor, extractor_lock, db_path,
+        analysis_rate_limiter=analysis_rate_limiter,
+    )
 
 
 def _rejection_text(photo: Optional[PhotoMetadata]) -> str:
@@ -1042,7 +1236,12 @@ async def _finalize(
     user_id: int, chat: Message, sessions: SessionManager, front_image: np.ndarray, profile_image: Optional[np.ndarray],
     extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock, db_path: Path,
     profile_fallback_extractor: Optional[FaceLandmarkExtractor] = None,
+    analysis_rate_limiter: Optional[RateLimiter] = None,
 ) -> None:
+    if analysis_rate_limiter is not None and not analysis_rate_limiter.allow(user_id):
+        logger.info("user_id=%s event=analysis_rate_limited stage=finalize", user_id)
+        await chat.answer(RATE_LIMITED_TEXT)
+        return
     session = sessions.get_or_create(user_id)
     session.state = UserState.PROCESSING
     started = time.monotonic()
@@ -1050,12 +1249,27 @@ async def _finalize(
 
     progress = await chat.answer(PROGRESS_QUALITY)
 
+    # Pre-launch hardening: this bot serializes ALL analyses behind one
+    # global lock (see services.run_analysis's docstring for why a
+    # semaphore wasn't chosen instead) -- a user arriving while someone
+    # else's analysis is already in flight would otherwise just see
+    # PROGRESS_ANALYZING sit still with no explanation. current_analysis_
+    # queue_depth() counts everyone currently queued OR running; > 0 here
+    # means at least one other analysis is ahead of this one.
+    queue_ahead = current_analysis_queue_depth()
+    if queue_ahead > 0:
+        await _safe_edit(progress, QUEUE_POSITION_TEXT.format(n=queue_ahead))
+
     try:
         await _safe_edit(progress, PROGRESS_ANALYZING)
         # embed_images=True ONLY here (the final, report-producing call) --
-        # the resulting photo goes straight back into this same user's own
-        # PDF and nowhere else; see cv_pipeline/analyze.py's embed_images
-        # docstring and docs/06_face_engine_redesign.md sec.23.
+        # the resulting photo goes into THIS user's freshly-sent report
+        # only. It is NOT persisted: save_analysis_to_history (below, via
+        # services._strip_embedded_images) always clears front_image/
+        # profile_image before writing to SQLite, regardless of what this
+        # call produces -- see that function's docstring for the pre-launch
+        # privacy fix this replaced. See also cv_pipeline/analyze.py's
+        # embed_images docstring and docs/06_face_engine_redesign.md sec.23.
         result = await run_analysis(
             front_image, profile_image, extractor=extractor, extractor_lock=extractor_lock, embed_images=True,
             profile_fallback_extractor=profile_fallback_extractor, sex=session.sex,

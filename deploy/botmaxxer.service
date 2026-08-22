@@ -1,0 +1,40 @@
+[Unit]
+Description=Botmaxxer Telegram bot (face-only MVP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Adjust these two paths to match where the repo actually lives and which
+# unprivileged user should run it -- do NOT run this as root.
+User=botmaxxer
+WorkingDirectory=/opt/botmaxxer
+EnvironmentFile=/opt/botmaxxer/.env
+ExecStart=/opt/botmaxxer/.venv/bin/python -m telegram_bot.bot
+
+# Restart=always: recovers from a crash (OOM kill, an unhandled exception
+# escaping main(), a segfault inside the MediaPipe C++ backend) without any
+# manual SSH intervention -- see DEPLOY.md's crash-recovery note.
+Restart=always
+RestartSec=5
+
+# Plain stdout/stderr -> journald. No FileHandler/log rotation is
+# configured in the application itself (telegram_bot/bot.py uses
+# logging.basicConfig to stdout only) -- journald's own retention (see
+# DEPLOY.md's log rotation section) is what actually bounds disk usage.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=botmaxxer
+
+# Basic hardening -- does not require root and does not touch any other
+# service on this host. Remove/relax any of these ONLY if they turn out to
+# break something (e.g. if the bot ever needs to write somewhere outside
+# WorkingDirectory).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/botmaxxer/data
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

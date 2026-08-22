@@ -1,3 +1,7 @@
+# Requires Python 3.11 specifically -- mediapipe==0.10.21 has no wheel for
+# Python 3.12+ as of this pin (confirmed: pip install fails on 3.14) and no
+# published wheel for <3.9 either. See DEPLOY.md for the exact `py -3.11`/
+# `python3.11` setup commands.
 mediapipe==0.10.21
 opencv-python==4.10.0.84
 numpy<2

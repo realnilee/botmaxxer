@@ -15,6 +15,7 @@ re-proving renderer compatibility.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from pathlib import Path
 
 import pytest
@@ -47,6 +48,16 @@ def db_path(tmp_path) -> Path:
     path = tmp_path / "history.sqlite3"
     history.init_db(path)
     return path
+
+
+def _without_images(result):
+    """Pre-launch privacy fix: save_analysis_to_history always strips
+    front_image/profile_image before persisting (see
+    telegram_bot.services._strip_embedded_images) -- a result reloaded from
+    history is therefore never == the original in-memory result if the
+    original had embedded images. Tests that check "the round trip
+    reconstructs the SAME result" now compare through this helper instead."""
+    return dataclasses.replace(result, front_image=None, profile_image=None)
 
 
 def _looks_like_a_pdf(path: Path) -> bool:
@@ -198,7 +209,7 @@ def test_render_saved_analysis_reconstructs_the_exact_original_result(db_path, m
     monkeypatch.setattr(services, "render_pdf", _spy_render_pdf)
 
     asyncio.run(render_saved_analysis(db_path, 1, analysis_id, Path("unused.pdf")))
-    assert captured["result"] == result
+    assert captured["result"] == _without_images(result)
 
 
 # ---------------------------------------------------------------------------
@@ -255,18 +266,29 @@ def test_real_photo_analyze_save_reload_and_rerender_to_pdf(db_path, tmp_path):
     assert _looks_like_a_pdf(fresh_pdf_path)
     assert _looks_like_a_pdf(saved_pdf_path)
 
-    # visual equivalence proxy: reportlab's output for the SAME AnalysisResult
-    # data is deterministic content-wise, so sizes should be very close (not
-    # byte-identical -- embedded timestamps/metadata can differ slightly)
+    # Pre-launch privacy fix: save_analysis_to_history strips front_image/
+    # profile_image before persisting (see
+    # telegram_bot.services._strip_embedded_images), so the reloaded PDF no
+    # longer embeds the original photo -- it falls back to the existing
+    # schematic (coordinate-only) rendering path instead (the same one
+    # already used whenever a photo isn't available, see
+    # cv_pipeline/html_report.py's EmbeddedImage docstring). The two PDFs
+    # are therefore NOT expected to be close in size anymore -- the old 5%
+    # equivalence assertion this replaced tested a guarantee the product no
+    # longer makes. What's still guaranteed: the reloaded PDF is smaller
+    # (no embedded photo bytes) but still a real, valid, non-trivial PDF.
     fresh_size = fresh_pdf_path.stat().st_size
     saved_size = saved_pdf_path.stat().st_size
-    assert abs(fresh_size - saved_size) / fresh_size < 0.05
+    assert saved_size < fresh_size
 
-    # the record reconstructed from storage is the exact same AnalysisResult
+    # the record reconstructed from storage matches the original AnalysisResult
+    # in everything EXCEPT the two image fields, which are always stripped.
     record = history.get_analysis(db_path, 555, analysis_id)
     from cv_pipeline.analysis_schema import analysis_result_from_json
     restored = analysis_result_from_json(record.result_json)
-    assert restored == result
+    assert restored == _without_images(result)
+    assert restored.front_image is None
+    assert restored.profile_image is None
 
 
 # ---------------------------------------------------------------------------
@@ -373,7 +395,7 @@ def test_render_saved_analysis_html_reconstructs_the_exact_original_result(db_pa
     monkeypatch.setattr(services, "render_html", _spy_render_html)
 
     asyncio.run(render_saved_analysis_html(db_path, 1, analysis_id, Path("unused.html")))
-    assert captured["result"] == result
+    assert captured["result"] == _without_images(result)
 
 
 def test_historical_analysis_html_findings_render_real_text_not_raw_keys(db_path, tmp_path, monkeypatch):
@@ -406,7 +428,14 @@ def test_real_photo_analyze_save_reload_and_rerender_to_html(db_path, tmp_path):
     """Phase 19 sec.7 HTML equivalent of
     test_real_photo_analyze_save_reload_and_rerender_to_pdf -- real photo ->
     real analyze_face(embed_images=True) -> SQLite -> reload -> HTML, with
-    embedded photos present (data URI) and no analyze_face call on reload."""
+    no analyze_face call on reload.
+
+    Pre-launch privacy fix: the FRESH report (rendered directly from the
+    in-memory `result`, never touching SQLite) still embeds the real photo
+    -- that guarantee is unchanged. The RELOADED report (rendered from
+    what save_analysis_to_history actually persisted) no longer does --
+    see telegram_bot.services._strip_embedded_images. This test now checks
+    both halves of that contract instead of assuming they're the same."""
     import cv2
 
     from cv_pipeline.landmarks import FaceLandmarkExtractor
@@ -421,6 +450,14 @@ def test_real_photo_analyze_save_reload_and_rerender_to_html(db_path, tmp_path):
         result = asyncio.run(services.run_analysis(
             front_arr, profile_arr, extractor=extractor, extractor_lock=lock, embed_images=True,
         ))
+
+        # the FRESH report (same result object, never round-tripped through
+        # SQLite) still embeds the real photo -- unchanged guarantee.
+        fresh_html_path = tmp_path / "fresh.html"
+        asyncio.run(services.render_html(result, fresh_html_path))
+        fresh_html_text = fresh_html_path.read_text(encoding="utf-8")
+        assert "data:image/jpeg;base64," in fresh_html_text
+
         analysis_id = asyncio.run(save_analysis_to_history(db_path, 555, result))
 
         saved_html_path = tmp_path / "from_history.html"
@@ -438,4 +475,12 @@ def test_real_photo_analyze_save_reload_and_rerender_to_html(db_path, tmp_path):
     assert saved_html_path.exists() and saved_html_path.stat().st_size > 0
     html_text = saved_html_path.read_text(encoding="utf-8")
     assert _looks_like_html(saved_html_path)
-    assert "data:image/jpeg;base64," in html_text  # embedded photo present, self-contained
+    # the RELOADED report no longer embeds the original photo -- privacy
+    # fix: front_image/profile_image are stripped before persisting.
+    assert "data:image/jpeg;base64," not in html_text
+
+    record = history.get_analysis(db_path, 555, analysis_id)
+    from cv_pipeline.analysis_schema import analysis_result_from_json
+    restored = analysis_result_from_json(record.result_json)
+    assert restored.front_image is None
+    assert restored.profile_image is None

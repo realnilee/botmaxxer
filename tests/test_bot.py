@@ -25,8 +25,14 @@ def test_bot_commands_only_lists_implemented_commands():
 
 
 def test_bot_commands_cover_the_documented_minimum_set():
+    """Pre-launch privacy requirement added /privacy to the visible command
+    menu (see cmd_privacy in handlers.py) -- /deletemydata deliberately
+    stays OUT of this menu (same "working but not advertised" treatment as
+    /skip already gets, see Phase 19 sec.1's own "don't list commands the
+    bot doesn't do" -- inverted here to "don't put a destructive one-tap
+    command in the main menu")."""
     names = {c.command for c in bot_module._BOT_COMMANDS}
-    assert names == {"start", "history", "compare", "help", "restart", "cancel"}
+    assert names == {"start", "history", "compare", "help", "privacy", "restart", "cancel"}
 
 
 def test_register_commands_calls_set_my_commands_with_the_full_list():

@@ -22,6 +22,11 @@ MENU_HISTORY_TEXT = "📚 Мои оценки"
 MENU_COMPARE_TEXT = "📊 Сравнить"
 MENU_HELP_TEXT = "❓ Помощь"
 
+CB_CONSENT_AGREE = "consent:agree"
+
+CB_DELETE_ALL_YES = "deleteall:yes"
+CB_DELETE_ALL_NO = "deleteall:no"
+
 CB_SEX_MALE = "sex:male"
 CB_SEX_FEMALE = "sex:female"
 
@@ -118,6 +123,24 @@ def main_menu_keyboard() -> ReplyKeyboardMarkup:
 def start_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📸 Начать оценку", callback_data=CB_START_ANALYSIS)],
+    ])
+
+
+def consent_keyboard() -> InlineKeyboardMarkup:
+    """Pre-launch privacy requirement: shown once per user (per
+    policy_version) before the very first sex/photo prompt -- see
+    handlers.py's WAITING_FOR_CONSENT flow and telegram_bot.history's
+    consent functions. One explicit button, no pre-checked/implicit
+    agreement."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Согласен, продолжить", callback_data=CB_CONSENT_AGREE)],
+    ])
+
+
+def delete_all_confirm_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Да, удалить всё", callback_data=CB_DELETE_ALL_YES)],
+        [InlineKeyboardButton(text="Отмена", callback_data=CB_DELETE_ALL_NO)],
     ])
 
 

@@ -45,6 +45,13 @@ def db_path(tmp_path) -> Path:
     return path
 
 
+def _without_images(result):
+    """Pre-launch privacy fix: save_analysis_to_history always strips
+    front_image/profile_image before persisting -- see
+    telegram_bot.services._strip_embedded_images."""
+    return dataclasses.replace(result, front_image=None, profile_image=None)
+
+
 def _looks_like_a_pdf(path: Path) -> bool:
     data = path.read_bytes()
     return data.startswith(b"%PDF-") and b"%%EOF" in data[-1024:]
@@ -73,8 +80,8 @@ def test_build_comparison_uses_saved_results(db_path):
     assert comparison.score_delta == 0.0  # identical content -> no change
     assert older_record.id == older_id
     assert newer_record.id == newer_id
-    assert loaded_older == older_result
-    assert loaded_newer == newer_result
+    assert loaded_older == _without_images(older_result)
+    assert loaded_newer == _without_images(newer_result)
 
 
 # ---------------------------------------------------------------------------
@@ -276,4 +283,9 @@ def test_real_photo_two_saved_analyses_compare_and_render_pdf(db_path, tmp_path)
     assert _looks_like_a_pdf(output_path)
     assert comparison.score_delta == 0.0  # same photos -> identical scores
     assert len(comparison.metric_changes) > 0
-    assert loaded_older.front_image is not None and loaded_newer.front_image is not None
+    # Pre-launch privacy fix: analyses loaded FROM HISTORY (as loaded_older/
+    # loaded_newer are here) never carry embedded photos -- see
+    # telegram_bot.services._strip_embedded_images. The comparison PDF
+    # still renders fine from the schematic fallback (see
+    # cv_pipeline/html_report.py's EmbeddedImage docstring).
+    assert loaded_older.front_image is None and loaded_newer.front_image is None
