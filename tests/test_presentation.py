@@ -61,8 +61,13 @@ def test_experimental_metric_not_shown_as_scored():
 
 
 def test_informational_metric_not_shown_as_scored():
-    # facial_thirds (not golden_ratio_face, which Phase 27 promoted into scoring)
-    result = make_result("facial_thirds", 90.0)
+    # philtrum_ratio: the sole folklore metric Phase 29 did NOT promote into
+    # scoring (no popular-convention number found for its exact ratio, see
+    # its MetricDefinition.notes) -- every other folklore metric that was
+    # "informational" before Phase 29 (facial_thirds, midface_ratio, etc.)
+    # is now scored, see docs/06_face_engine_redesign.md sec.14's Phase 29
+    # addendum.
+    result = make_result("philtrum_ratio", 90.0)
     presentation = build_metric_presentation(result)
     assert presentation.scored is False
     assert presentation.category == "structural"  # category is still shown for transparency, just not scored

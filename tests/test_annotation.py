@@ -60,15 +60,24 @@ class TestOnRealPhotos:
         """nasolabial_angle + e_line_upper_lip + e_line_lower_lip share
         reference points (metric_correlation_pairs) -- their Annotations
         must carry the SAME dependency_group_id so a renderer can visually
-        cluster them, while gonial_angle (independent) must NOT share it."""
+        cluster them. Phase 29: chin_height_ratio/lower_face_ratio were
+        promoted into scoring and share chin_menton with gonial_angle,
+        which in turn shares subnasale with nasolabial_angle via
+        lower_face_ratio -- these connected components TRANSITIVELY merge
+        into one large group (gonial_angle + chin_height_ratio +
+        lower_face_ratio + nasolabial_angle + both e_line metrics), unlike
+        pre-Phase-29, when gonial_angle was isolated. This is the
+        anti-double-counting machinery correctly doing its job now that
+        more scored metrics share dependencies -- not a bug to route
+        around."""
         metrics, points, landmarks_px = profile_data
         annotations = {a.metric_id: a for a in build_annotations(metrics, points, landmarks_px)}
         nasolabial_group = annotations["nasolabial_angle"].dependency_group_id
         e_upper_group = annotations["e_line_upper_lip"].dependency_group_id
         e_lower_group = annotations["e_line_lower_lip"].dependency_group_id
+        gonial_group = annotations["gonial_angle"].dependency_group_id
         assert nasolabial_group is not None
-        assert nasolabial_group == e_upper_group == e_lower_group
-        assert annotations["gonial_angle"].dependency_group_id is None
+        assert nasolabial_group == e_upper_group == e_lower_group == gonial_group
 
     def test_each_annotation_has_its_own_geometry_not_shared_across_group(self, profile_data):
         """Even though the group shares an id, each metric's line geometry
@@ -214,14 +223,25 @@ class TestOnRealPhotos:
         already covered by test_gonial_angle_annotation_uses_the_same_side_the_score_used
         above). Points shown to the user must be EXACTLY the set of points
         MetricDefinition.dependencies declares (the same set raw_fn reads off
-        the `points` object) -- no fewer, no more, no substitutes."""
+        the `points` object) -- no fewer, no more, no substitutes.
+
+        lower_face_ratio is ALSO excluded (Phase 29): its denominator is a
+        hairline point resolved on the fly from a separate segmentation
+        model, not a FaceReferencePoints field -- dependencies correctly
+        lists brow_left/brow_right/nose_tip (used to pick which side's
+        forehead to anchor the hairline search on, see
+        metric_registry._raw_lower_face_ratio) even though the annotation
+        deliberately draws only the real, drawable numerator segment
+        (subnasale-chin_menton) -- see annotation.py's dedicated
+        lower_face_ratio branch for why re-running segmentation just to
+        draw a denominator line isn't justified for a folklore-tier metric."""
         from cv_pipeline.metric_registry import REGISTRY
 
         metrics, points, landmarks_px = profile_data
         by_id = {m.metric_id: m for m in metrics}
         checked = 0
         for definition in REGISTRY:
-            if definition.metric_id == "gonial_angle" or not definition.include_in_score:
+            if definition.metric_id in ("gonial_angle", "lower_face_ratio") or not definition.include_in_score:
                 continue
             if definition.view != "profile" or not definition.dependencies:
                 continue

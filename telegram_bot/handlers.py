@@ -35,6 +35,8 @@ from telegram_bot.keyboards import (
     CB_RESTART,
     CB_RESUME,
     CB_RETRY,
+    CB_SEX_FEMALE,
+    CB_SEX_MALE,
     CB_START_ANALYSIS,
     MENU_COMPARE_TEXT,
     MENU_HELP_TEXT,
@@ -48,6 +50,7 @@ from telegram_bot.keyboards import (
     main_menu_keyboard,
     rejection_keyboard,
     resume_keyboard,
+    sex_selection_keyboard,
     start_keyboard,
     waiting_for_profile_keyboard,
 )
@@ -86,8 +89,9 @@ START_TEXT = (
     "Привет 👋\n\n"
     "Я могу оценить пропорции и визуальные метрики лица "
     "и прислать подробный отчёт.\n\n"
-    "Для начала отправь фотографию лица анфас."
+    "Для начала скажи, как к тебе обращаться в отчёте."
 )
+SEX_PROMPT_TEXT = "Ты мужчина или женщина?"
 # Phase 19 sec.2: sent as a SECOND message right after START_TEXT so the
 # persistent ReplyKeyboardMarkup menu can be attached -- a single
 # sendMessage can only carry one reply_markup (either the inline "Начать
@@ -121,7 +125,7 @@ HELP_TEXT = (
     f"{SUPPORT_LINE}"
 )
 RESUME_TEXT = "У тебя уже есть незавершённая оценка."
-RESTART_TEXT = "Начинаем заново 🔄\n\nОтправь фотографию лица анфас."
+RESTART_TEXT = "Начинаем заново 🔄"
 CANCEL_TEXT = "Оценка отменена.\n\nКогда захочешь попробовать снова — нажми кнопку ниже."
 FRONT_ACCEPTED_TEXT = (
     "Фото анфас получено ✅\n\n"
@@ -321,6 +325,8 @@ def _format_recommendations_summary(result: AnalysisResult, recommendations: Rec
 
 
 def _prompt_for_state(session: Session) -> tuple[str, Optional[InlineKeyboardMarkup]]:
+    if session.state == UserState.WAITING_FOR_SEX:
+        return SEX_PROMPT_TEXT, sex_selection_keyboard()
     if session.state == UserState.WAITING_FOR_FRONT:
         return WAITING_FOR_FRONT_HINT, None
     if session.state == UserState.WAITING_FOR_PROFILE:
@@ -401,6 +407,7 @@ async def cmd_restart(message: Message, sessions: SessionManager) -> None:
     sessions.reset(user_id)
     logger.info("user_id=%s event=restart", user_id)
     await message.answer(RESTART_TEXT)
+    await message.answer(SEX_PROMPT_TEXT, reply_markup=sex_selection_keyboard())
 
 
 @router.message(Command("cancel"))
@@ -469,7 +476,35 @@ async def menu_help(message: Message) -> None:
 @router.callback_query(F.data == CB_START_ANALYSIS)
 async def cb_start_analysis(callback: CallbackQuery, sessions: SessionManager) -> None:
     await callback.answer()
+    sessions.get_or_create(callback.from_user.id)  # session starts at WAITING_FOR_SEX by default
+    await callback.message.answer(SEX_PROMPT_TEXT, reply_markup=sex_selection_keyboard())
+
+
+async def _accept_sex(callback: CallbackQuery, sessions: SessionManager, sex: str) -> None:
+    """Shared by cb_sex_male/cb_sex_female. Only ever writes session.sex if
+    the session is still genuinely waiting for it -- a stale/duplicate
+    button tap (double-click, or a button from a session the user has since
+    /restart'd past) must not silently rewrite an already-in-progress
+    session's sex or replay the front-photo prompt out of order."""
+    await callback.answer()
+    user_id = callback.from_user.id
+    session = sessions.get_or_create(user_id)
+    if session.state != UserState.WAITING_FOR_SEX:
+        return
+    session.sex = sex
+    session.state = UserState.WAITING_FOR_FRONT
+    logger.info("user_id=%s event=sex_selected sex=%s", user_id, sex)
     await callback.message.answer(WAITING_FOR_FRONT_HINT)
+
+
+@router.callback_query(F.data == CB_SEX_MALE)
+async def cb_sex_male(callback: CallbackQuery, sessions: SessionManager) -> None:
+    await _accept_sex(callback, sessions, "male")
+
+
+@router.callback_query(F.data == CB_SEX_FEMALE)
+async def cb_sex_female(callback: CallbackQuery, sessions: SessionManager) -> None:
+    await _accept_sex(callback, sessions, "female")
 
 
 @router.callback_query(F.data == CB_RESUME)
@@ -487,6 +522,7 @@ async def cb_restart(callback: CallbackQuery, sessions: SessionManager) -> None:
     sessions.reset(user_id)
     logger.info("user_id=%s event=restart_via_button", user_id)
     await callback.message.answer(RESTART_TEXT)
+    await callback.message.answer(SEX_PROMPT_TEXT, reply_markup=sex_selection_keyboard())
 
 
 @router.callback_query(F.data == CB_ADD_PROFILE)
@@ -833,6 +869,14 @@ async def _dispatch_incoming_image(
     """Shared front/profile dispatch, identical for a `photo` or `document`
     upload once decoded -- see _download_and_decode's docstring."""
     user_id = message.from_user.id
+    if session.state == UserState.WAITING_FOR_SEX:
+        # A user who sends a photo before answering the sex prompt (ignores
+        # the buttons, or the prompt scrolled away) still gets asked --
+        # never silently treated as front/profile with sex left None, and
+        # never a rejected/discarded photo (Session doesn't retain it
+        # either way, so nothing is lost by asking again).
+        await message.answer(SEX_PROMPT_TEXT, reply_markup=sex_selection_keyboard())
+        return
     if session.state == UserState.WAITING_FOR_FRONT:
         await _handle_front(user_id, message, sessions, session, image_bgr, extractor, extractor_lock)
     else:
@@ -852,6 +896,9 @@ async def handle_photo(
 
     if session.state == UserState.PROCESSING:
         await message.answer(ALREADY_PROCESSING_TEXT)
+        return
+    if session.state == UserState.WAITING_FOR_SEX:
+        await message.answer(SEX_PROMPT_TEXT, reply_markup=sex_selection_keyboard())
         return
 
     try:
@@ -888,6 +935,9 @@ async def handle_document(
 
     if session.state == UserState.PROCESSING:
         await message.answer(ALREADY_PROCESSING_TEXT)
+        return
+    if session.state == UserState.WAITING_FOR_SEX:
+        await message.answer(SEX_PROMPT_TEXT, reply_markup=sex_selection_keyboard())
         return
 
     document = message.document
@@ -932,7 +982,7 @@ async def _handle_front(
     progress = await chat.answer(PROGRESS_QUALITY)
     try:
         await _safe_edit(progress, PROGRESS_ANALYZING)
-        result = await run_analysis(image_bgr, None, extractor=extractor, extractor_lock=extractor_lock)
+        result = await run_analysis(image_bgr, None, extractor=extractor, extractor_lock=extractor_lock, sex=session.sex)
     except Exception:
         logger.exception("user_id=%s event=analysis_failed stage=front", user_id)
         session.state = UserState.WAITING_FOR_FRONT
@@ -1008,7 +1058,7 @@ async def _finalize(
         # docstring and docs/06_face_engine_redesign.md sec.23.
         result = await run_analysis(
             front_image, profile_image, extractor=extractor, extractor_lock=extractor_lock, embed_images=True,
-            profile_fallback_extractor=profile_fallback_extractor,
+            profile_fallback_extractor=profile_fallback_extractor, sex=session.sex,
         )
     except Exception:
         logger.exception("user_id=%s event=analysis_failed stage=finalize", user_id)

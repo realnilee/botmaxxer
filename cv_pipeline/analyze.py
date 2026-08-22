@@ -56,14 +56,21 @@ def analyze_face(
     the same "absent" state as `profile=None`. This function does not
     invent any new rejection taxonomy; it only calls the existing one.
 
-    `sex`: accepted because it is part of the pre-agreed public API surface
-    (see docs/06_face_engine_redesign.md sec.16 open question 4) but
-    DELIBERATELY NOT wired into anything -- no metric in
-    `cv_pipeline.metric_registry.REGISTRY` currently reads a sex-conditioned
-    reference range or score function, so branching on it here would be
-    fake, unused logic. Kept as a real (not swallowed) keyword so the
-    signature does not have to change again the day a sex-conditioned
-    metric is actually added.
+    `sex`: caller-supplied self-report ("male"/"female"/"unspecified"/None
+    all accepted, see cv_pipeline.metric_types.Sex) -- e.g. a Telegram user
+    answering "мужчина / женщина" before submitting photos. Forwarded
+    unchanged to `build_analysis_result`, which uses it (with
+    Confidence.HIGH -- a deliberate self-report is treated as maximally
+    trustworthy) ONLY to select PSL tier-label VOCABULARY
+    (config.psl_tiers_for_sex) -- it never changes score_0_100 or any
+    metric's reference range: no metric in `cv_pipeline.metric_registry.
+    REGISTRY` currently reads a sex-conditioned reference range or score
+    function, so this stays presentation-only until one does. An earlier
+    version of this codebase (Phase 27) auto-detected sex from front-photo
+    landmark geometry instead of asking the user; that heuristic was
+    removed by explicit product decision (unvalidated, added error/
+    uncertainty for something the user can simply be asked) -- self-report
+    is now the ONLY source.
 
     `config`: forwarded unchanged to `analyze_face_photo` (quality/framing
     gates) and to `build_analysis_result` (category weights, PSL tiers,
@@ -134,4 +141,5 @@ def analyze_face(
         config=config,
         front_image_bgr=front if embed_images else None,
         profile_image_bgr=profile if embed_images else None,
+        sex=sex,
     )

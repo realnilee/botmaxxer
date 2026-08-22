@@ -334,7 +334,11 @@ def test_product_classification_derives_from_existing_flags():
     assert product_classification(mentolabial) == "experimental"
     assert product_classification(facial_convexity) == "informational"
     assert product_classification(gonial) == "core"
-    assert product_classification(facial_thirds) == "informational"
+    # Phase 29: facial_thirds was promoted into scoring alongside 7 other
+    # popular-convention folklore metrics (explicit product instruction --
+    # see docs/06_face_engine_redesign.md sec.14's Phase 29 addendum), so it
+    # now classifies as core too.
+    assert product_classification(facial_thirds) == "core"
     # Phase 27: golden_ratio_face was promoted into scoring (include_in_score=True),
     # so it now classifies as core too -- classification derives purely from
     # that flag, same as gonial_angle, with no special-casing for evidence tier.

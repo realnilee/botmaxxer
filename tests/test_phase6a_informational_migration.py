@@ -20,6 +20,7 @@ metrics stay informational") and covered by its own dedicated tests instead.
 from dataclasses import replace
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 
@@ -93,19 +94,38 @@ def test_not_migrated_metric_keeps_empty_dependencies(metric_id):
     assert definition.dependencies == ()
 
 
-def test_core_scored_metric_count_still_seven_plus_golden_ratio():
+def test_core_scored_metric_count_still_seven_plus_golden_ratio_plus_phase29():
     """Phase 6A constraint was 'stays exactly 7' (that phase only touched
     informational metrics). Phase 27 deliberately added an 8th: golden_ratio_face
-    (see its MetricDefinition.notes) -- so the guard now is 8, not a silent
-    drift back to 7."""
+    (see its MetricDefinition.notes). Phase 29 (explicit product instruction:
+    this is an informational/community product, not a scientific one --
+    popular looksmax conventions should be scored, not withheld) added 8 more:
+    6 of MIGRATED_FRONT (all but fwhr, which keeps its perceived-dominance-
+    not-attractiveness distinction and stays informational) plus 2 of
+    MIGRATED_PROFILE (chin_height_ratio/lower_face_ratio, both with formulas
+    REDEFINED to match real popular-convention numbers -- see their raw_fn
+    docstrings; philtrum_ratio stays informational, no popular convention
+    found for its exact ratio) -- so the guard now is 16, not a silent
+    drift back to 8."""
     scored = [d for d in REGISTRY if d.include_in_score]
-    assert len(scored) == 8
+    assert len(scored) == 16
     assert "golden_ratio_face" in {d.metric_id for d in scored}
 
 
-def test_no_migrated_metric_became_scored():
+def test_migrated_metrics_scored_status_matches_phase29_decision():
+    """Phase 29 promoted 7 of the 9 MIGRATED_ALL metrics into scoring using
+    real popular-convention numbers (see docs/06_face_engine_redesign.md
+    sec.14's Phase 29 addendum / each REF_* ReferenceRange's source).
+    Two holdouts stay informational: philtrum_ratio (no popular convention
+    found for its exact ratio, see its MetricDefinition.notes) and fwhr
+    (strong evidence for PERCEIVED DOMINANCE specifically, weak/contradictory
+    for attractiveness -- a genuine scientific distinction, not a missing
+    popular-convention number, so Phase 29's 'score popular conventions'
+    instruction doesn't apply to it the same way)."""
+    still_informational = {"philtrum_ratio", "fwhr"}
     for metric_id in MIGRATED_ALL:
-        assert _DEFINITIONS[metric_id].include_in_score is False
+        expected = metric_id not in still_informational
+        assert _DEFINITIONS[metric_id].include_in_score is expected, metric_id
 
 
 def test_no_migrated_metric_evidence_tier_changed():
@@ -240,8 +260,11 @@ class TestNumericEquivalenceOnRealPhotos:
 
     @pytest.mark.parametrize("metric_id,legacy_fn_name", [
         ("philtrum_ratio", "philtrum_ratio"),
-        ("chin_height_ratio", "chin_height_ratio"),
-        ("lower_face_ratio", "lower_face_ratio"),
+        # chin_height_ratio/lower_face_ratio deliberately EXCLUDED here since
+        # Phase 29: their formulas were intentionally redefined to match real
+        # popular-convention ratios (chin-to-philtrum / hairline-based lower
+        # third) and are no longer expected to match the legacy popular_ratios.py
+        # formula at all -- see TestPhase29RedefinedMetrics below instead.
     ])
     def test_profile_metric_matches_legacy_within_tolerance(self, extractor, metric_id, legacy_fn_name):
         lm = self._landmarks(extractor, "profile.jpg")
@@ -249,6 +272,59 @@ class TestNumericEquivalenceOnRealPhotos:
         legacy_value = getattr(pr, legacy_fn_name)(lm)
         new_value = _DEFINITIONS[metric_id].raw_fn(points, lm, None)
         assert new_value == pytest.approx(legacy_value, rel=_LEGACY_EQUIVALENCE_TOLERANCE), (metric_id, legacy_value, new_value)
+
+
+@requires_real_assets
+class TestPhase29RedefinedMetrics:
+    """chin_height_ratio and lower_face_ratio got NEW formulas in Phase 29
+    (see metric_registry._raw_chin_height_ratio/_raw_lower_face_ratio
+    docstrings) -- these tests check the NEW formula's actual behavior on
+    real photos, not equivalence with the pre-Phase-29 legacy formula
+    (which TestNumericEquivalenceOnRealPhotos above deliberately no longer
+    checks for these two)."""
+
+    @pytest.fixture(scope="class")
+    def extractor(self):
+        from cv_pipeline.landmarks import FaceLandmarkExtractor
+
+        with FaceLandmarkExtractor() as ex:
+            yield ex
+
+    def _landmarks(self, extractor, name: str) -> np.ndarray:
+        image_bgr = cv2.imread(str(PHOTOS_DIR / name))
+        image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+        result = extractor.extract(image_rgb)
+        assert result is not None
+        return result.pixel_coords()
+
+    def test_chin_height_ratio_matches_chin_over_philtrum_directly(self, extractor):
+        lm = self._landmarks(extractor, "profile.jpg")
+        points = resolve_reference_points(lm, view="profile")
+        philtrum_len = float(np.linalg.norm(points.subnasale - points.lip_top))
+        chin_h = float(np.linalg.norm(points.chin_menton - points.lip_bottom))
+        expected = chin_h / philtrum_len
+        new_value = _DEFINITIONS["chin_height_ratio"].raw_fn(points, lm, None)
+        assert new_value == pytest.approx(expected, rel=1e-6)
+
+    def test_lower_face_ratio_requires_image_bgr_for_hairline_segmentation(self, extractor):
+        """Unlike every other metric in this registry (except
+        skin_homogeneity), lower_face_ratio's new formula genuinely needs
+        image_bgr -- passing None must fail explicitly, not silently
+        degrade to a wrong number."""
+        lm = self._landmarks(extractor, "profile.jpg")
+        points = resolve_reference_points(lm, view="profile")
+        with pytest.raises(ValueError, match="image_bgr required"):
+            _DEFINITIONS["lower_face_ratio"].raw_fn(points, lm, None)
+
+    def test_lower_face_ratio_on_real_photo_with_hairline_segmentation(self, extractor):
+        image_bgr = cv2.imread(str(PHOTOS_DIR / "profile.jpg"))
+        image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+        result = extractor.extract(image_rgb)
+        points = resolve_reference_points(result.pixel_coords(), view="profile")
+        new_value = _DEFINITIONS["lower_face_ratio"].raw_fn(points, result.pixel_coords(), image_bgr)
+        # sanity range, not a tight assertion -- a real lower-third-of-face
+        # ratio should land somewhere plausible (not degenerate/negative/huge)
+        assert 0.15 < new_value < 0.75
 
 
 # ---------------------------------------------------------------------------
@@ -461,22 +537,31 @@ class TestAnnotationsOnRealPhotos:
         assert result.raw_value == pytest.approx(num / face_h, rel=1e-6)
 
     def test_chin_height_ratio_annotation_geometry_matches_formula(self, profile_data):
+        """Phase 29: formula redefined to chin-height/philtrum-length -- the
+        denominator line changed from (nose_tip, chin_menton) to
+        (subnasale, lip_top) to match, see annotation.py's updated
+        _RATIO_LINE_PAIRS entry."""
         result, points, landmarks_px = self._get(profile_data, "chin_height_ratio")
         annotation = build_annotation("chin_height_ratio", result, points, landmarks_px)
         assert ("lip_bottom", "chin_menton") in annotation.lines
-        assert ("nose_tip", "chin_menton") in annotation.lines
-        face_h = float(np.linalg.norm(points.nose_tip - points.chin_menton))
+        assert ("subnasale", "lip_top") in annotation.lines
+        philtrum_len = float(np.linalg.norm(points.subnasale - points.lip_top))
         num = float(np.linalg.norm(points.chin_menton - points.lip_bottom))
-        assert result.raw_value == pytest.approx(num / face_h, rel=1e-6)
+        assert result.raw_value == pytest.approx(num / philtrum_len, rel=1e-6)
 
     def test_lower_face_ratio_annotation_geometry_matches_formula(self, profile_data):
+        """Phase 29: formula redefined to subnasale-to-chin/hairline-to-chin
+        -- the annotation can only draw the NUMERATOR (hairline has no
+        named FaceReferencePoints field, see annotation.py's dedicated
+        lower_face_ratio branch), so this only checks the primary line and
+        that raw_value lands in a plausible range, not an exact formula
+        match against annotation geometry alone (the denominator isn't
+        drawable to compare against)."""
         result, points, landmarks_px = self._get(profile_data, "lower_face_ratio")
         annotation = build_annotation("lower_face_ratio", result, points, landmarks_px)
         assert ("subnasale", "chin_menton") in annotation.lines
-        assert ("nose_tip", "chin_menton") in annotation.lines
-        face_h = float(np.linalg.norm(points.nose_tip - points.chin_menton))
-        num = float(np.linalg.norm(points.chin_menton - points.subnasale))
-        assert result.raw_value == pytest.approx(num / face_h, rel=1e-6)
+        assert result.raw_value is not None
+        assert 0.15 < result.raw_value < 0.75
 
 
 # ---------------------------------------------------------------------------

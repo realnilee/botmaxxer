@@ -18,12 +18,20 @@ from typing import Optional
 
 import numpy as np
 
+from cv_pipeline.metric_types import Sex
 from telegram_bot.states import UserState
 
 
 @dataclass
 class Session:
-    state: UserState = UserState.WAITING_FOR_FRONT
+    # A fresh session always starts by asking sex before any photo -- see
+    # handlers.py's WAITING_FOR_SEX prompt. `sex` stays None until the user
+    # answers; it is the ONLY source of sex this bot ever uses (no geometric
+    # auto-detection, see cv_pipeline/presentation.py's build_analysis_result
+    # docstring) and is carried unchanged into run_analysis for the whole
+    # rest of this session, front-only retries included.
+    state: UserState = UserState.WAITING_FOR_SEX
+    sex: Optional[Sex] = None
     front_image: Optional[np.ndarray] = None
 
 

@@ -29,6 +29,7 @@ from typing import Optional
 import numpy as np
 
 from cv_pipeline.analyze import analyze_face
+from cv_pipeline.metric_types import Sex
 from cv_pipeline.analysis_schema import (
     ANALYSIS_RESULT_SCHEMA_VERSION,
     InvalidAnalysisResultError,
@@ -137,6 +138,7 @@ async def run_analysis(
     extractor_lock: asyncio.Lock,
     profile_fallback_extractor: Optional[FaceLandmarkExtractor] = None,
     embed_images: bool = False,
+    sex: Optional[Sex] = None,
 ) -> AnalysisResult:
     """The ONLY call site of cv_pipeline.analyze.analyze_face in this
     package. Serialized behind extractor_lock -- MediaPipe Tasks API
@@ -157,11 +159,18 @@ async def run_analysis(
     leaves this same user's own report); every other caller of
     run_analysis (e.g. the front-only quality pre-check in handlers.py)
     leaves it False, matching analyze_face's own default and this
-    function's own default."""
+    function's own default.
+
+    `sex`: the user's self-reported answer to the WAITING_FOR_SEX prompt
+    (see handlers.py), carried on Session.sex and forwarded unchanged to
+    analyze_face -- this function does not ask, validate, or default it in
+    any way beyond passing None through when the caller has none yet (e.g.
+    handlers.py's front-only quality pre-check runs before the sex prompt
+    was ever answered in some code paths)."""
     async with extractor_lock:
         return await asyncio.to_thread(
             analyze_face, front, profile, extractor=extractor,
-            profile_fallback_extractor=profile_fallback_extractor, embed_images=embed_images,
+            profile_fallback_extractor=profile_fallback_extractor, embed_images=embed_images, sex=sex,
         )
 
 

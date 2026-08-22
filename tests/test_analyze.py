@@ -201,15 +201,60 @@ def test_analyze_face_is_deterministic_front_only():
 
 
 # ---------------------------------------------------------------------------
-# sex parameter: accepted, inert, does not change output
+# sex parameter: user self-report, affects ONLY PSL tier vocabulary
 # ---------------------------------------------------------------------------
 
-def test_sex_parameter_accepted_but_does_not_change_output():
+def test_sex_parameter_inert_on_a_rejected_photo():
+    """No metrics resolve at all when the photo is rejected before landmark
+    extraction -- psl stays None either way, so sex has nothing to act on.
+    Covers the same "does not crash / does not fabricate a result" ground
+    the old inert-parameter test covered."""
     from cv_pipeline.analyze import analyze_face
 
     without_sex = analyze_face(_tiny_black_image(), extractor=_RejectingStubExtractor())
     with_sex = analyze_face(_tiny_black_image(), sex="female", extractor=_RejectingStubExtractor())
     assert dataclasses.asdict(without_sex) == dataclasses.asdict(with_sex)
+
+
+@requires_real_assets
+def test_sex_parameter_changes_tier_vocabulary_not_score():
+    """A real user self-report (not the removed Phase 27 auto-classifier --
+    see cv_pipeline/presentation.py's build_analysis_result docstring) must
+    select the matching PSLTier community-label set and stamp
+    tier_sex_profile, but must NEVER move score_0_100 or the neutral
+    tier_label -- sex is presentation-only, no metric's reference range
+    reads it (see cv_pipeline.metric_registry.REGISTRY). `sex="unspecified"`
+    (a user who declined to answer, not merely absent) is the one that
+    exercises PSL_TIERS_NEUTRAL -- see psl_tiers_for_sex/compute_psl_result:
+    `sex=None` takes an entirely separate branch (config.psl_tiers, the
+    historically male-labeled default) for backward compatibility with
+    pre-Phase-27 callers, so it is NOT equivalent to "unspecified" here."""
+    import cv2
+
+    from cv_pipeline.analyze import analyze_face
+
+    front = cv2.imread(str(PHOTOS_DIR / "front.jpg"))
+
+    unspecified = analyze_face(front, sex="unspecified")
+    male = analyze_face(front, sex="male")
+    female = analyze_face(front, sex="female")
+
+    assert unspecified.psl is not None and male.psl is not None and female.psl is not None
+    assert unspecified.psl.tier_sex_profile == "unspecified"
+    assert male.psl.tier_sex_profile == "male"
+    assert female.psl.tier_sex_profile == "female"
+
+    # same underlying score/severity tier regardless of who was asked
+    assert male.psl.score_0_100 == female.psl.score_0_100 == unspecified.psl.score_0_100
+    assert male.psl.tier_label == female.psl.tier_label == unspecified.psl.tier_label
+
+    # community label vocabulary genuinely differs once a sex is known --
+    # "unspecified" carries no community label at all (PSL_TIERS_NEUTRAL),
+    # while male/female do and differ from each other.
+    assert unspecified.psl.community_tier_label == ""
+    assert male.psl.community_tier_label != ""
+    assert female.psl.community_tier_label != ""
+    assert male.psl.community_tier_label != female.psl.community_tier_label
 
 
 # ---------------------------------------------------------------------------

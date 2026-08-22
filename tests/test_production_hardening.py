@@ -187,6 +187,10 @@ def test_weird_sequence_start_photo_restart_photo_cancel_photo_start(sessions, e
 
     m1 = _make_message(user_id)
     asyncio.run(handlers.cmd_start(m1, sessions))
+    assert sessions.get(user_id).state == UserState.WAITING_FOR_SEX
+
+    sex_cb1 = _make_callback(user_id, "sex:male")
+    asyncio.run(handlers.cb_sex_male(sex_cb1, sessions))
     assert sessions.get(user_id).state == UserState.WAITING_FOR_FRONT
 
     m2 = _make_message(user_id, photo_bytes=_valid_sized_jpeg_bytes())
@@ -195,8 +199,12 @@ def test_weird_sequence_start_photo_restart_photo_cancel_photo_start(sessions, e
 
     m3 = _make_message(user_id)
     asyncio.run(handlers.cmd_restart(m3, sessions))
-    assert sessions.get(user_id).state == UserState.WAITING_FOR_FRONT
+    assert sessions.get(user_id).state == UserState.WAITING_FOR_SEX
     assert sessions.get(user_id).front_image is None
+
+    sex_cb2 = _make_callback(user_id, "sex:male")
+    asyncio.run(handlers.cb_sex_male(sex_cb2, sessions))
+    assert sessions.get(user_id).state == UserState.WAITING_FOR_FRONT
 
     m4 = _make_message(user_id, photo_bytes=_valid_sized_jpeg_bytes())
     asyncio.run(handlers.handle_photo(m4, sessions, extractor=object(), extractor_lock=extractor_lock, db_path="irrelevant.db"))
@@ -208,6 +216,13 @@ def test_weird_sequence_start_photo_restart_photo_cancel_photo_start(sessions, e
 
     m6 = _make_message(user_id, photo_bytes=_valid_sized_jpeg_bytes())
     asyncio.run(handlers.handle_photo(m6, sessions, extractor=object(), extractor_lock=extractor_lock, db_path="irrelevant.db"))
+    # a brand-new session (post-/cancel) asks for sex first, same as any fresh session
+    assert sessions.get(user_id).state == UserState.WAITING_FOR_SEX
+
+    sex_cb3 = _make_callback(user_id, "sex:male")
+    asyncio.run(handlers.cb_sex_male(sex_cb3, sessions))
+    m6b = _make_message(user_id, photo_bytes=_valid_sized_jpeg_bytes())
+    asyncio.run(handlers.handle_photo(m6b, sessions, extractor=object(), extractor_lock=extractor_lock, db_path="irrelevant.db"))
     assert sessions.get(user_id).state == UserState.WAITING_FOR_PROFILE  # treated as a fresh front photo
 
     m7 = _make_message(user_id)
@@ -306,6 +321,7 @@ def test_multiple_photo_sizes_uses_the_largest(sessions, extractor_lock, monkeyp
         captured_file_ids.append(file_id)
         return type("F", (), {"file_path": "photos/f.jpg"})()
 
+    sessions.get_or_create(1).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     message = _make_message(1, photo_bytes=_valid_sized_jpeg_bytes())
     small = type("P", (), {"file_id": "small"})()
     medium = type("P", (), {"file_id": "medium"})()
@@ -321,6 +337,7 @@ def test_multiple_photo_sizes_uses_the_largest(sessions, extractor_lock, monkeyp
 
 
 def test_undecodable_bytes_disguised_as_photo_gives_friendly_prompt(sessions, extractor_lock):
+    sessions.get_or_create(1).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     message = _make_message(1, photo_bytes=b"\xff\xd8\xff this is not really a valid jpeg stream at all")
     asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path="irrelevant.db"))
     assert message.answer.call_args[0][0] == handlers.INVALID_CONTENT_TEXT

@@ -18,7 +18,7 @@ from cv_pipeline.annotation import Annotation, build_annotations
 from cv_pipeline.config import DEFAULT_CONFIG, EngineConfig, PSL_DISCLAIMER_RU
 from cv_pipeline.interpretation import build_findings
 from cv_pipeline.metric_registry import REGISTRY
-from cv_pipeline.metric_types import MetricDefinition, MetricResult
+from cv_pipeline.metric_types import Confidence, MetricDefinition, MetricResult, Sex
 from cv_pipeline.pipeline import FacePhotoResult
 from cv_pipeline.presentation_types import AnalysisResult, EmbeddedImage, MetricPresentation, PhotoMetadata
 from cv_pipeline.scoring_engine import compute_potential_score, compute_psl_result, merge_metric_results
@@ -181,12 +181,25 @@ def build_analysis_result(
     config: EngineConfig = DEFAULT_CONFIG,
     front_image_bgr: Optional[np.ndarray] = None,
     profile_image_bgr: Optional[np.ndarray] = None,
+    sex: Optional[Sex] = None,
 ) -> AnalysisResult:
     """front_image_bgr/profile_image_bgr are OPTIONAL -- see
     presentation_types.EmbeddedImage. The pipeline itself does not retain
     photos after processing (privacy default from earlier phases); passing
     an image here is an explicit opt-in by the CALLER, not something this
-    function goes looking for."""
+    function goes looking for.
+
+    `sex`: caller-supplied self-report ("male"/"female"/"unspecified"/None),
+    e.g. a Telegram user answering "мужчина / женщина" before the first
+    photo. This is the ONLY source of sex this function ever uses -- Phase
+    27's geometric auto-classifier (front-photo landmark ratios) was removed
+    per explicit product decision: an unvalidated heuristic guessing at
+    something the user can just be asked directly added error and
+    uncertainty for no benefit. Passed straight through to
+    compute_psl_result with Confidence.HIGH (a deliberate self-report is
+    strictly more trustworthy than any geometric estimate could be) --
+    unspecified/None still fall back to the neutral tier vocabulary exactly
+    as before (see compute_psl_result/psl_tiers_for_sex)."""
     front_metrics = front.analysis.metrics if (front is not None and front.status == "ok") else []
     profile_metrics = profile.analysis.metrics if (profile is not None and profile.status == "ok") else []
     merged = merge_metric_results(front_metrics, profile_metrics)
@@ -194,24 +207,7 @@ def build_analysis_result(
     front_meta = build_photo_metadata(front, "front")
     profile_meta = build_photo_metadata(profile, "profile")
 
-    # Phase 27: sex detection needs a front photo's reference points (see
-    # sex_classification.classify_sex's view=="front" requirement) -- absent
-    # one (profile-only submission), sex/sex_confidence stay None and
-    # compute_psl_result falls back to its pre-Phase-27 behavior (neutral
-    # tier vocabulary, config.psl_tiers). Never raises: classify_sex can
-    # ValueError on a degenerate measurement, which is treated the same as
-    # "no signal" rather than failing the whole analysis over a cosmetic
-    # tier-label choice.
-    sex = None
-    sex_confidence = None
-    if front is not None and front.status == "ok":
-        try:
-            from cv_pipeline.sex_classification import classify_sex
-
-            sex_result = classify_sex(front.analysis.reference_points)
-            sex, sex_confidence = sex_result.sex, sex_result.confidence
-        except ValueError:
-            pass
+    sex_confidence = Confidence.HIGH if sex is not None else None
 
     psl = compute_psl_result(
         merged, registry=registry, config=config,

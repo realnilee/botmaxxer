@@ -22,6 +22,9 @@ MENU_HISTORY_TEXT = "📚 Мои оценки"
 MENU_COMPARE_TEXT = "📊 Сравнить"
 MENU_HELP_TEXT = "❓ Помощь"
 
+CB_SEX_MALE = "sex:male"
+CB_SEX_FEMALE = "sex:female"
+
 CB_START_ANALYSIS = "start_analysis"
 CB_RESUME = "resume"
 CB_RESTART = "restart"
@@ -115,6 +118,24 @@ def main_menu_keyboard() -> ReplyKeyboardMarkup:
 def start_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📸 Начать оценку", callback_data=CB_START_ANALYSIS)],
+    ])
+
+
+def sex_selection_keyboard() -> InlineKeyboardMarkup:
+    """Asked once per session, before the first photo -- see
+    handlers.py::_prompt_for_state / cb_start_analysis. Replaces the removed
+    Phase 27 geometric auto-classifier (cv_pipeline/sex_classification.py):
+    a direct question is simpler and more accurate than guessing from face
+    geometry, see docs/06_face_engine_redesign.md sec.31-adjacent product
+    decision. Two buttons only, no "unspecified" option in the keyboard
+    itself -- a user who ignores this prompt and sends a photo anyway
+    still gets a full report (see handlers.py's photo-during-WAITING_FOR_SEX
+    handling), just with the neutral tier vocabulary."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="👨 Мужчина", callback_data=CB_SEX_MALE),
+            InlineKeyboardButton(text="👩 Женщина", callback_data=CB_SEX_FEMALE),
+        ],
     ])
 
 

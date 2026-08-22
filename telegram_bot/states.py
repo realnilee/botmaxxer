@@ -10,6 +10,7 @@ from enum import Enum
 
 
 class UserState(str, Enum):
+    WAITING_FOR_SEX = "waiting_for_sex"
     WAITING_FOR_FRONT = "waiting_for_front"
     WAITING_FOR_PROFILE = "waiting_for_profile"
     PROCESSING = "processing"

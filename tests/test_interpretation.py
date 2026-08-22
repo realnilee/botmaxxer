@@ -33,11 +33,13 @@ def test_unavailable_produces_no_finding():
 
 def test_informational_metric_never_produces_a_finding():
     """Explicit scope limit: only CORE (scored) metrics generate findings --
-    an informational ratio like facial_thirds must not produce a
+    an informational ratio like philtrum_ratio must not produce a
     strength/weakness judgment, evidence-backed or not. (golden_ratio_face
-    used to be this test's example but was promoted into scoring in
-    Phase 27, so it's no longer a valid "informational" example.)"""
-    findings = build_findings([make_result("facial_thirds", 95.0)])
+    and facial_thirds used to be this test's example but were promoted into
+    scoring in Phase 27/29 respectively, so philtrum_ratio -- the sole
+    folklore metric Phase 29 did NOT promote, see its MetricDefinition.notes
+    -- is the current valid "informational" example.)"""
+    findings = build_findings([make_result("philtrum_ratio", 95.0)])
     assert findings == []
 
 

@@ -167,11 +167,14 @@ PSL_TIERS_FEMALE: tuple[PSLTier, ...] = (
     PSLTier("exceptional", 93.0, "Eve"),
 )
 
-# Used whenever sex is "unspecified" OR detection confidence is too low to
-# act on (see sex_classification.py / MUST NOT assert a confident label on
-# weak evidence -- explicit product instruction) -- same neutral `label`s,
-# no community alias at all (empty string), so the UI shows a plain tier
-# name instead of guessing a gendered one.
+# Used whenever sex is "unspecified" (user declined/wasn't asked) -- same
+# neutral `label`s, no community alias at all (empty string), so the UI
+# shows a plain tier name instead of guessing a gendered one. Sex is now a
+# direct user self-report (asked before the first photo, see
+# telegram_bot/handlers.py) rather than detected -- there is no low-
+# confidence case to fall back from anymore, but psl_tiers_for_sex keeps its
+# sex_confidence parameter for backward compatibility with any caller still
+# passing one (e.g. LOW would still fall back here, same as before).
 PSL_TIERS_NEUTRAL: tuple[PSLTier, ...] = tuple(PSLTier(t.label, t.min_score, "") for t in PSL_TIERS)
 
 PSL_DISCLAIMER_RU = (

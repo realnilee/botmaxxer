@@ -66,6 +66,7 @@ def test_phase20_real_photo_full_lifecycle_a_through_k(db_path):
     with FaceLandmarkExtractor() as extractor:
         # --- A: front as photo -------------------------------------------------
         user_a = 20001
+        sessions.get_or_create(user_a).state = UserState.WAITING_FOR_FRONT  # sex prompt covered elsewhere
         m_a = _make_message(user_a, photo_bytes=front_bytes)
         asyncio.run(handlers.handle_photo(m_a, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path))
         assert sessions.get(user_a).state == UserState.WAITING_FOR_PROFILE
@@ -73,6 +74,7 @@ def test_phase20_real_photo_full_lifecycle_a_through_k(db_path):
 
         # --- B: front as document -----------------------------------------------
         user_b = 20002
+        sessions.get_or_create(user_b).state = UserState.WAITING_FOR_FRONT  # sex prompt covered elsewhere
         m_b = _make_document_message(user_b, document_bytes=front_bytes, mime_type="image/jpeg", file_name="front.jpg")
         asyncio.run(handlers.handle_document(m_b, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path))
         assert sessions.get(user_b).state == UserState.WAITING_FOR_PROFILE
@@ -103,6 +105,7 @@ def test_phase20_real_photo_full_lifecycle_a_through_k(db_path):
 
         # --- E: complete front + profile flow through the REAL handlers ---------
         user_e = 20003
+        sessions.get_or_create(user_e).state = UserState.WAITING_FOR_FRONT  # sex prompt covered elsewhere
         m_e1 = _make_message(user_e, photo_bytes=front_bytes)
         asyncio.run(handlers.handle_photo(m_e1, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path))
         assert sessions.get(user_e).state == UserState.WAITING_FOR_PROFILE
@@ -165,6 +168,7 @@ def test_phase20_real_photo_full_lifecycle_a_through_k(db_path):
             services.analyze_face = real_analyze_face
 
         # a second saved evaluation (real analyze_face, needed for K) --------
+        sessions.get_or_create(user_e).state = UserState.WAITING_FOR_FRONT  # sex prompt covered elsewhere
         m_e3 = _make_message(user_e, photo_bytes=front_bytes)
         asyncio.run(handlers.handle_photo(m_e3, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path))
         m_e4 = _make_message(user_e, photo_bytes=profile_bytes)

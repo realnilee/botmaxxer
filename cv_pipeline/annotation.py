@@ -127,8 +127,17 @@ _RATIO_LINE_PAIRS: dict[str, tuple[tuple[str, str], ...]] = {
     "eye_spacing_ratio": (("eye_left_inner", "eye_right_inner"), ("eye_left_inner", "eye_left_outer"), ("eye_right_inner", "eye_right_outer")),
     "jaw_to_face_width_ratio": (("jaw_left", "jaw_right"), ("cheekbone_left", "cheekbone_right")),
     "philtrum_ratio": (("subnasale", "lip_top"), ("nose_tip", "chin_menton")),
-    "chin_height_ratio": (("lip_bottom", "chin_menton"), ("nose_tip", "chin_menton")),
-    "lower_face_ratio": (("subnasale", "chin_menton"), ("nose_tip", "chin_menton")),
+    # Phase 29: chin_height_ratio's formula changed to chin-height/philtrum-
+    # length (see metric_registry._raw_chin_height_ratio) -- the denominator
+    # segment updated to match (subnasale-lip_top is the exact same philtrum
+    # segment philtrum_ratio's own numerator already draws above).
+    "chin_height_ratio": (("lip_bottom", "chin_menton"), ("subnasale", "lip_top")),
+    # Phase 29: lower_face_ratio's formula changed to subnasale-to-chin /
+    # HAIRLINE-to-chin (see metric_registry._raw_lower_face_ratio) --
+    # hairline is not a FaceReferencePoints field (resolved on the fly from
+    # a separate segmentation model, not a landmark), so it has no named
+    # point this table can reference. Handled as a dedicated branch in
+    # build_annotation below instead of a table entry.
     "golden_ratio_face": (("oval_top", "chin_menton"), ("oval_left", "oval_right")),
 }
 # Phase 23: role per line in _RATIO_LINE_PAIRS, same order/length -- the
@@ -141,7 +150,6 @@ _RATIO_LINE_ROLES: dict[str, tuple[str, ...]] = {
     "jaw_to_face_width_ratio": ("primary", "reference"),
     "philtrum_ratio": ("primary", "reference"),
     "chin_height_ratio": ("primary", "reference"),
-    "lower_face_ratio": ("primary", "reference"),
     "golden_ratio_face": ("primary", "reference"),
 }
 
@@ -374,6 +382,27 @@ def build_annotation(
             lines=(("lip_top", "lip_seam_center"), ("lip_seam_center", "lip_bottom")), region_indices=(),
             label=definition.label_ru, visualization_type="ratio", confidence=confidence, dependency_group_id=group_id,
             line_roles=("primary", "primary"),
+        )
+
+    if metric_id == "lower_face_ratio":
+        # Phase 29: the denominator (hairline-to-chin) has no named
+        # FaceReferencePoints field -- hairline is resolved on the fly from
+        # a separate segmentation model, not a landmark point (see
+        # metric_registry._raw_lower_face_ratio) -- so unlike every other
+        # _RATIO_LINE_PAIRS entry, only the NUMERATOR (the real, drawable
+        # subnasale-to-chin segment) gets a line here. Re-running the
+        # segmentation model just to draw one more line on the photo would
+        # be a real per-annotation CV cost for a cosmetic line, not
+        # justified by this being a folklore-tier metric.
+        subnasale, chin_menton = ref_points.subnasale, ref_points.chin_menton
+        if subnasale is None or chin_menton is None:
+            return None
+        points = (_labeled_point("subnasale", subnasale), _labeled_point("chin_menton", chin_menton))
+        return Annotation(
+            annotation_id=f"annotation:{metric_id}", metric_id=metric_id, view=ref_points.view, points=points,
+            lines=(("subnasale", "chin_menton"),), region_indices=(), label=definition.label_ru,
+            visualization_type="ratio", confidence=confidence, dependency_group_id=group_id,
+            line_roles=("primary",),
         )
 
     if metric_id in _RATIO_LINE_PAIRS:

@@ -228,26 +228,21 @@ def compute_category_score(
     # coverage floor, no reduction at full coverage.
     confidence = raw_confidence * (0.5 + 0.5 * coverage)
 
-    # Phase 27 guard: a category whose contributing metrics are ALL
-    # folklore-tier must never single-handedly enter the top-level PSL blend,
-    # no matter how much coverage that gives it. Concretely: golden_ratio_face
-    # (folklore) is the sole SCORED structural metric on a front-only photo
-    # (gonial_angle needs profile) -- confirmed on a real photo, this let one
-    # debunked-premise metric swing structural from "insufficient_data" to a
-    # score that alone moved final PSL by -24.7 points and 2 tiers. Coverage
-    # alone doesn't catch this (0.5 clears the 0.34 floor) because coverage
-    # measures HOW MANY core metrics resolved, not how much evidence backs
-    # them. No existing category can trigger this today (every other core
-    # metric is weak/moderate/strong) -- this is specifically why
-    # golden_ratio_face's own weight cap wasn't enough on its own.
-    all_folklore = all(r.evidence_tier == "folklore" for r in contributing)
-
-    if all_folklore:
+    # Phase 27 introduced a guard here that excluded any category whose
+    # contributing metrics were ALL folklore-tier from the PSL blend
+    # entirely (triggered once, see git history: golden_ratio_face alone
+    # swung Structural by -24.7 points on a front-only photo). Phase 29
+    # REMOVED that guard by explicit product instruction: this product now
+    # deliberately scores popular looksmax conventions on their own terms
+    # (see the Phase 29 REF_* ReferenceRange sources), including entire
+    # categories that are folklore-only by construction (e.g.
+    # harmony/feature_proportions, which is eye_spacing_ratio/lip_ratio/
+    # nose_mouth_width_ratio -- all folklore, all now scored). A folklore-
+    # only category behaves exactly like any other category from here on:
+    # coverage alone decides insufficient_data/partial/ok.
+    if coverage < config.category_insufficient_data_coverage:
         status = "insufficient_data"
         score_out: Optional[float] = None
-    elif coverage < config.category_insufficient_data_coverage:
-        status = "insufficient_data"
-        score_out = None
     elif coverage < config.category_partial_coverage:
         status = "partial"
         score_out = score

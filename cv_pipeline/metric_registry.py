@@ -132,6 +132,82 @@ def score_golden_ratio_face(value_ratio: float) -> float:
 
 
 # ---------------------------------------------------------------------------
+# Phase 29: popular looksmaxxing-convention score functions for 6 of the 9
+# previously-informational folklore metrics -- see REF_* ReferenceRange
+# objects near each metric's definition below for the exact source of each
+# number (looksmax.org threads, neoclassical/Farkas canon citations), per
+# explicit product instruction: this is an informational/community product,
+# not a scientific one, so widely-cited popular convention numbers are
+# scored (weighted down via EVIDENCE_WEIGHTS["folklore"]=0.15 same as
+# golden_ratio_face already was), not withheld for lack of scientific
+# backing -- but every number here is a REAL cited community convention,
+# never invented by this codebase. See docs/06_face_engine_redesign.md
+# sec.14/31 for the pre-Phase-29 "informational only" decision this
+# reverses, and this phase's own report for the reversal's rationale.
+# ---------------------------------------------------------------------------
+
+
+def score_facial_thirds(value_ratio: float) -> float:
+    """Popular target ~1.0 ('equal thirds', classical Vitruvius/da Vinci
+    neoclassical canon) -- see REF_FACIAL_THIRDS. A narrower masculine
+    alternative (~0.87-0.89) is debated within looksmax.org itself, not a
+    second consensus number, so not used as the band."""
+    return band_score(value_ratio, low=0.90, high=1.10, falloff=0.20)
+
+
+def score_eye_spacing_ratio(value_ratio: float) -> float:
+    """Popular target ~1.0 ('one eye width apart'), cited range 0.93-1.04
+    on looksmax.org -- see REF_EYE_SPACING_RATIO."""
+    return band_score(value_ratio, low=0.93, high=1.04, falloff=0.20)
+
+
+def score_jaw_to_face_width_ratio(value_ratio: float) -> float:
+    """Popular target 0.75-0.90 (core cluster ~0.80-0.85 across several
+    looksmax.org threads + jaw-implant aesthetic-surgery sources) -- see
+    REF_JAW_TO_FACE_WIDTH_RATIO."""
+    return band_score(value_ratio, low=0.75, high=0.90, falloff=0.15)
+
+
+def score_lip_ratio(value_ratio: float) -> float:
+    """Popular target 1.6 ('golden ratio lips', widely cited in aesthetic
+    medicine/beauty media AND looksmax content) -- see REF_LIP_RATIO for
+    the honest caveat that actual preference-rating research (PMFA
+    Journal 2024, JAMA Facial Plastic Surgery 2017) found 1:1 preferred
+    over 1:1.6 by a majority of raters, i.e. this is the popular claim,
+    not the research finding."""
+    return band_score(value_ratio, low=1.5, high=1.7, falloff=0.3)
+
+
+def score_midface_ratio(value_ratio: float) -> float:
+    """Popular target 0.9-1.1 (the single most frequently named ratio by
+    that exact name in looksmax.org content, but with no single-number
+    consensus across threads -- 0.95-1, 1.1:1, 0.93-1.01 all cited) -- see
+    REF_MIDFACE_RATIO."""
+    return band_score(value_ratio, low=0.9, high=1.1, falloff=0.2)
+
+
+def score_nose_mouth_width_ratio(value_ratio: float) -> float:
+    """Popular target 1.5 (neoclassical/Farkas canon: mouth ~1.5x nose
+    width, also independently cited on looksmax.org, cluster 1.4-1.6) --
+    see REF_NOSE_MOUTH_WIDTH_RATIO."""
+    return band_score(value_ratio, low=1.4, high=1.6, falloff=0.2)
+
+
+def score_chin_height_ratio(value_ratio: float) -> float:
+    """Popular 'chin-to-philtrum ratio' target 2.0-3.0 (looksmax.org) --
+    see REF_CHIN_HEIGHT_RATIO. Formula redefined in Phase 29, see
+    _raw_chin_height_ratio's docstring."""
+    return band_score(value_ratio, low=2.0, high=3.0, falloff=0.5)
+
+
+def score_lower_face_ratio(value_ratio: float) -> float:
+    """Popular looksmax.org 'masculine lower third' target 0.40-0.45 (of
+    whole hairline-to-chin face height) -- see REF_LOWER_FACE_RATIO.
+    Formula redefined in Phase 29, see _raw_lower_face_ratio's docstring."""
+    return band_score(value_ratio, low=0.40, high=0.45, falloff=0.05)
+
+
+# ---------------------------------------------------------------------------
 # Raw measurement functions: (points, landmarks_px, image_bgr) -> float
 # ---------------------------------------------------------------------------
 
@@ -372,17 +448,65 @@ def _raw_philtrum_ratio(points: FaceReferencePoints, _lm, _img) -> float:
 
 
 def _raw_chin_height_ratio(points: FaceReferencePoints, _lm, _img) -> float:
-    face_h = distance(points.nose_tip, points.chin_menton)
-    if face_h == 0:
-        raise ValueError("_raw_chin_height_ratio: degenerate face height")
-    return distance(points.chin_menton, points.lip_bottom) / face_h
+    """Phase 29: REDEFINED to match the actual popular looksmax.org
+    'chin-to-philtrum ratio' convention (chin height / philtrum length),
+    replacing the old chin-height-over-whole-face-height definition, which
+    had no popular-convention number to score against (see the Phase 29
+    research report -- looksmax.org discusses chin height only as an
+    absolute mm figure, never as a ratio to nose_tip-to-chin, so that old
+    formula could never honestly cite a target). philtrum length
+    (subnasale-to-lip_top) is the same distance philtrum_ratio's numerator
+    already uses -- not a new concept, just reused as this metric's
+    denominator."""
+    philtrum_len = distance(points.subnasale, points.lip_top)
+    if philtrum_len == 0:
+        raise ValueError("_raw_chin_height_ratio: degenerate philtrum length")
+    return distance(points.chin_menton, points.lip_bottom) / philtrum_len
 
 
-def _raw_lower_face_ratio(points: FaceReferencePoints, _lm, _img) -> float:
-    face_h = distance(points.nose_tip, points.chin_menton)
-    if face_h == 0:
-        raise ValueError("_raw_lower_face_ratio: degenerate face height")
-    return distance(points.chin_menton, points.subnasale) / face_h
+def _raw_lower_face_ratio(points: FaceReferencePoints, _lm, image_bgr) -> float:
+    """Phase 29: REDEFINED to match the popular looksmax.org 'lower face
+    third' convention (lower-third height / whole-face height, measured
+    hairline-to-chin), replacing the old subnasale-to-chin-over-nose-to-chin
+    definition, which used the wrong denominator to honestly cite either
+    the classical 33% canon or looksmax.org's 40-45% 'masculine' figure
+    (see the Phase 29 research report). Requires a REAL hairline point,
+    which cv_pipeline.reference_points/FaceReferencePoints cannot provide
+    (MediaPipe's face mesh only covers visible skin, never hair -- see
+    that module's docstring) -- resolved here via
+    cv_pipeline.hair_segmentation's separate MediaPipe Selfie Multiclass
+    segmenter (hair/face-skin category boundary), the ONLY raw_fn in this
+    registry that needs image_bgr for something other than skin_homogeneity's
+    pixel-color analysis. The segmenter is a lazy module-level singleton
+    (get_hair_segmenter()) so it's created once, not once per photo -- see
+    that module's docstring for why this couldn't just be threaded through
+    like FaceLandmarkExtractor without touching every raw_fn's signature."""
+    if image_bgr is None:
+        raise ValueError("_raw_lower_face_ratio: image_bgr required for hairline segmentation")
+    from cv_pipeline.hair_segmentation import estimate_hairline_y, get_hair_segmenter
+
+    image_rgb = image_bgr[:, :, ::-1]
+    segmenter = get_hair_segmenter()
+    seg_result = segmenter.segment(image_rgb)
+    # POSTERIOR side only (away from nose) -- same criterion
+    # _raw_gonial_angle uses (nose_tip vs midline_x), for the same reason:
+    # on a profile photo the anterior side's landmarks collapse onto the
+    # occluded far side of the head in MediaPipe's monocular projection, so
+    # only the posterior brow point is a meaningful horizontal anchor for
+    # where the visible forehead actually is. On a front photo, both sides
+    # are equally valid; using the posterior-side selector there still
+    # picks a real brow point (nose_tip is ~centered, so the "posterior"
+    # label is just an arbitrary consistent pick, not a front-specific bug).
+    posterior_is_left = points.nose_tip[0] > points.midline_x
+    forehead_anchor = points.brow_left if posterior_is_left else points.brow_right
+    x_at_forehead = int(round(forehead_anchor[0]))
+    hairline_y = estimate_hairline_y(seg_result.category_mask, x_at_forehead)
+    if hairline_y is None:
+        raise ValueError("_raw_lower_face_ratio: hairline not resolvable from segmentation mask")
+    whole_face_h = abs(points.chin_menton[1] - hairline_y)
+    if whole_face_h == 0:
+        raise ValueError("_raw_lower_face_ratio: degenerate whole-face height")
+    return abs(points.chin_menton[1] - points.subnasale[1]) / whole_face_h
 
 
 # ---------------------------------------------------------------------------
@@ -449,6 +573,106 @@ REF_GOLDEN_RATIO_FACE = ReferenceRange(
     "underlying phi=1.618 premise is debunked -- see MetricDefinition.notes for the full reasoning on why this is "
     "included in scoring anyway (product instruction) without overclaiming evidence. n=16 is not enough for a stable "
     "population estimate; revisit this range as the calibration dataset grows (see Phase 25/26 reports).",
+)
+
+# Phase 29: 6 popular-convention ReferenceRanges researched from actual
+# looksmax.org threads / neoclassical-canon citations (web search, not
+# invented) -- see each score_* function's docstring above and the phase
+# report for the full source list per number, including where the
+# community itself has NO single consensus value (midface_ratio,
+# jaw_to_face_width_ratio) vs. a widely-repeated one (eye_spacing_ratio,
+# lip_ratio, nose_mouth_width_ratio).
+REF_FACIAL_THIRDS = ReferenceRange(
+    low=0.90, high=1.10, falloff=0.20, reference_type="psl_convention",
+    unit="ratio (subnasale-to-brow height / chin-to-subnasale height)",
+    source="Classical 'equal facial thirds' canon (Vitruvius/da Vinci-era neoclassical proportions), widely repeated "
+    "across historical and popular beauty-canon sources -- target ~1.0 (equal middle/lower thirds). NOT a validated "
+    "attractiveness predictor: direct measurement studies (PMC4369102, n=168, see docs/01_research_dossier.md) found "
+    "this canon holds for only 0-20% of real faces. A narrower 'masculine' alternative (~0.87-0.89) is debated on "
+    "looksmax.org but is not itself a second consensus number, so not used here.",
+    calibration_status="product_heuristic",
+    notes="Phase 29: included in scoring per explicit product instruction (informational/community product, not "
+    "scientific) -- evidence_tier stays 'folklore', weight stays the modest EVIDENCE_WEIGHTS['folklore']=0.15.",
+)
+REF_EYE_SPACING_RATIO = ReferenceRange(
+    low=0.93, high=1.04, falloff=0.20, reference_type="psl_convention",
+    unit="ratio (intercanthal gap / average eye width)",
+    source="'One eye width apart' -- the most widely cited popular eye-spacing rule, repeated across looksmax.org "
+    "threads and general beauty content; specific range 0.93-1.04 cited on looksmax.org measuring guides. No "
+    "peer-reviewed attractiveness study found for this exact ratio.",
+    calibration_status="product_heuristic",
+    notes="Phase 29: included in scoring per explicit product instruction, folklore tier/weight unchanged.",
+)
+REF_JAW_TO_FACE_WIDTH_RATIO = ReferenceRange(
+    low=0.75, high=0.90, falloff=0.15, reference_type="psl_convention", unit="ratio (jaw width / cheekbone width)",
+    source="looksmax.org threads on bigonial-to-bizygomatic/jaw-to-cheekbone ratio cite a range from 0.625 to 0.90 "
+    "depending on measurement method (soft-tissue jaw width vs. bony bigonial width); the core cluster repeated "
+    "across multiple sources is 0.75-0.90 (jaw ~80-85% of cheekbone width), which this range uses. No single "
+    "consensus number exists even within the community.",
+    calibration_status="product_heuristic",
+    notes="Phase 29: included in scoring per explicit product instruction, folklore tier/weight unchanged.",
+)
+REF_LIP_RATIO = ReferenceRange(
+    low=1.5, high=1.7, falloff=0.3, reference_type="psl_convention", unit="ratio (lower lip height / upper lip height)",
+    source="'Golden ratio lips' (1:1.6, sometimes stated as 1.618) -- one of the most widely repeated popular beauty "
+    "targets, cited across aesthetic medicine marketing and looksmax content alike. HONEST CAVEAT: actual "
+    "preference-rating research disagrees -- PMFA Journal 2024 (n=307) found 1:1 preferred by 43-46% of raters vs. "
+    "1:1.6 preferred mainly by older respondents (p=0.035); this range reflects the popular CLAIM, not a validated "
+    "preference finding (see docs/01_research_dossier.md/docs/06_face_engine_redesign.md sec.14 for the original "
+    "research that led to this metric being demoted before Phase 29).",
+    calibration_status="product_heuristic",
+    notes="Phase 29: included in scoring per explicit product instruction despite the documented research "
+    "contradiction above -- this is a deliberate 'popular convention, not science' inclusion, folklore tier/weight "
+    "unchanged, and the contradiction stays documented here rather than hidden.",
+)
+REF_MIDFACE_RATIO = ReferenceRange(
+    low=0.9, high=1.1, falloff=0.2, reference_type="psl_convention",
+    unit="ratio (cheekbone width / brow-to-subnasale height)",
+    source="'Midface ratio' is one of the most frequently named specific metrics in looksmax.org content by that "
+    "exact term, but the community has NO single consensus number: threads variously cite 0.95-1, 1.1:1, and "
+    "0.93-1.01, often measured with different landmark points (interpupillary distance / pupil-to-lip height) than "
+    "this metric's bizygomatic-width/brow-to-subnasale definition. This range is the rough overlap of the cited "
+    "values, not a single authoritative source.",
+    calibration_status="product_heuristic",
+    notes="Phase 29: included in scoring per explicit product instruction, folklore tier/weight unchanged. The "
+    "landmark-definition mismatch with community usage is a known limitation, not silently glossed over.",
+)
+REF_NOSE_MOUTH_WIDTH_RATIO = ReferenceRange(
+    low=1.4, high=1.6, falloff=0.2, reference_type="psl_convention", unit="ratio (mouth width / nose width)",
+    source="Neoclassical/Farkas anthropometric canon: mouth width ~1.5x nose width, cited both in classical "
+    "beauty-canon literature and independently on looksmax.org (cluster 1.4-1.6 across sources). Farkas's own "
+    "population data found only ~1/5 of real faces actually reach 1.5, i.e. this is a popular target, not a "
+    "population norm.",
+    calibration_status="product_heuristic",
+    notes="Phase 29: included in scoring per explicit product instruction, folklore tier/weight unchanged.",
+)
+REF_CHIN_HEIGHT_RATIO = ReferenceRange(
+    low=2.0, high=3.0, falloff=0.5, reference_type="psl_convention",
+    unit="ratio (chin height, chin_menton-to-lip_bottom / philtrum length, subnasale-to-lip_top)",
+    source="looksmax.org 'chin-to-philtrum ratio' threads cite a 2.0-3.0 range, with some formulas making the "
+    "'ideal' depend on absolute philtrum length in mm (e.g. lower target for a longer philtrum). This range uses "
+    "the simple 2.0-3.0 band, not the mm-dependent formula, since this codebase doesn't have a validated "
+    "px-to-mm calibration (see docs/06_face_engine_redesign.md for why absolute-mm claims are avoided elsewhere).",
+    calibration_status="product_heuristic",
+    notes="Phase 29: this metric's FORMULA was redefined from the old (non_modifiable) chin-height/whole-face-"
+    "height ratio to match this popular convention exactly -- see _raw_chin_height_ratio's docstring. "
+    "raw_value for records created before this phase is NOT comparable to records after it.",
+)
+REF_LOWER_FACE_RATIO = ReferenceRange(
+    low=0.40, high=0.45, falloff=0.05, reference_type="psl_convention",
+    unit="ratio (lower-third height, subnasale-to-chin_menton / whole face height, hairline-to-chin_menton)",
+    source="looksmax.org 'masculine lower-third' convention: 40-45% of whole face height (hairline to chin), "
+    "vs. the classical neoclassical-canon 33% ('equal thirds', see REF_FACIAL_THIRDS) which the community "
+    "explicitly considers a more feminine/'gynecocentric' proportion for this specific ratio. This range uses "
+    "the looksmax 'masculine' figure since that's the community's own stated target for this exact ratio, not "
+    "the classical one already covered by facial_thirds.",
+    calibration_status="product_heuristic",
+    notes="Phase 29: this metric's FORMULA was redefined from subnasale-to-chin/nose_tip-to-chin to the "
+    "looksmax-convention subnasale-to-chin/hairline-to-chin -- see _raw_lower_face_ratio's docstring. Requires "
+    "cv_pipeline.hair_segmentation (new dependency, MediaPipe Selfie Multiclass Segmenter) -- if the hairline "
+    "isn't resolvable (e.g. hair fully covering the forehead), this metric returns LANDMARK_UNAVAILABLE rather "
+    "than a fabricated value. raw_value for records created before this phase is NOT comparable to records "
+    "after it.",
 )
 
 
@@ -604,20 +828,24 @@ REGISTRY: tuple[MetricDefinition, ...] = (
     ),
     MetricDefinition(
         metric_id="facial_thirds", label_ru="Трети лица", category_path=("structural", "facial_proportions", "facial_thirds"),
-        view="front", unit="ratio", evidence_tier="folklore", reference_type="descriptive_only", include_in_score=False,
-        dependencies=("brow_left", "brow_right", "subnasale", "chin_menton"), raw_fn=_raw_facial_thirds, modifiability="non_modifiable",
-        notes="Debunked as 'equal thirds' by direct measurement (PMC4369102, n=168) -- informational only. "
+        view="front", unit="ratio", evidence_tier="folklore", reference_type="psl_convention", include_in_score=True,
+        dependencies=("brow_left", "brow_right", "subnasale", "chin_menton"), raw_fn=_raw_facial_thirds,
+        score_fn=score_facial_thirds, reference=REF_FACIAL_THIRDS, modifiability="non_modifiable",
+        notes="Debunked as SCIENCE ('equal thirds' contradicted by direct measurement, PMC4369102, n=168) but "
+        "kept as the classical/popular canon target -- see REF_FACIAL_THIRDS. "
         "Phase 6A: migrated onto FaceReferencePoints (brow_left/brow_right/subnasale/chin_menton, "
         "same anatomical criteria brow_point()/subnasale_point()/oval-argmax used, just centralized + "
-        "robustified) -- see docs/06_face_engine_redesign.md sec.18. Evidence tier/scoring unchanged.",
+        "robustified) -- see docs/06_face_engine_redesign.md sec.18. Phase 29: added to scoring, see REF_FACIAL_THIRDS.",
     ),
     MetricDefinition(
         metric_id="midface_ratio", label_ru="Мидфейс", category_path=("structural", "midface", "midface_ratio"),
-        view="front", unit="ratio", evidence_tier="folklore", reference_type="descriptive_only", include_in_score=False,
+        view="front", unit="ratio", evidence_tier="folklore", reference_type="psl_convention", include_in_score=True,
         dependencies=("brow_left", "brow_right", "subnasale", "cheekbone_left", "cheekbone_right"),
-        raw_fn=_raw_midface_ratio, modifiability="non_modifiable",
+        raw_fn=_raw_midface_ratio, score_fn=score_midface_ratio, reference=REF_MIDFACE_RATIO, modifiability="non_modifiable",
         notes="Phase 6A: migrated onto FaceReferencePoints (cheekbone band identical to face_shape.py's, "
-        "brow/subnasale as facial_thirds) -- see docs/06_face_engine_redesign.md sec.18.",
+        "brow/subnasale as facial_thirds) -- see docs/06_face_engine_redesign.md sec.18. Phase 29: added to "
+        "scoring using the popular looksmax.org 'midface ratio' convention -- see REF_MIDFACE_RATIO for the "
+        "landmark-definition caveat.",
     ),
     MetricDefinition(
         metric_id="fwhr", label_ru="fWHR (воспринимаемая доминантность)", category_path=("structural", "midface", "fwhr"),
@@ -629,41 +857,49 @@ REGISTRY: tuple[MetricDefinition, ...] = (
     ),
     MetricDefinition(
         metric_id="eye_spacing_ratio", label_ru="Расстояние между глазами", category_path=("harmony", "feature_proportions", "eye_spacing_ratio"),
-        view="front", unit="ratio", evidence_tier="folklore", reference_type="descriptive_only", include_in_score=False,
+        view="front", unit="ratio", evidence_tier="folklore", reference_type="psl_convention", include_in_score=True,
         dependencies=("eye_left_inner", "eye_left_outer", "eye_right_inner", "eye_right_outer"),
-        raw_fn=_raw_eye_spacing_ratio, modifiability="non_modifiable",
+        raw_fn=_raw_eye_spacing_ratio, score_fn=score_eye_spacing_ratio, reference=REF_EYE_SPACING_RATIO, modifiability="non_modifiable",
         notes="Phase 6A: migrated onto FaceReferencePoints -- eye_corner_points() is the exact same "
         "distance-to-midline algorithm already centralized for canthal_tilt, no refactor needed at all. "
-        "See docs/06_face_engine_redesign.md sec.18.",
+        "See docs/06_face_engine_redesign.md sec.18. Phase 29: added to scoring using the popular 'one eye "
+        "width apart' convention -- see REF_EYE_SPACING_RATIO.",
     ),
     MetricDefinition(
         metric_id="nose_mouth_width_ratio", label_ru="Рот/нос", category_path=("harmony", "feature_proportions", "nose_mouth_width_ratio"),
-        view="front", unit="ratio", evidence_tier="folklore", reference_type="descriptive_only", include_in_score=False,
-        dependencies=(), raw_fn=_legacy("nose_mouth_width_ratio"), modifiability="non_modifiable",
+        view="front", unit="ratio", evidence_tier="folklore", reference_type="psl_convention", include_in_score=True,
+        dependencies=(), raw_fn=_legacy("nose_mouth_width_ratio"), score_fn=score_nose_mouth_width_ratio,
+        reference=REF_NOSE_MOUTH_WIDTH_RATIO, modifiability="non_modifiable",
         notes="Phase 6A audit: NOT migrated. Mouth width matches mouth_left/mouth_right exactly, but "
         "nose WIDTH (lateral min-x/max-x of NOSE_INDICES) has no corresponding FaceReferencePoints field -- "
         "the only existing nose field (nose_tip) is a protrusion/anterior-direction point, a different axis "
         "entirely. Per explicit product instruction, we do not add a new reference point just to manufacture "
-        "an annotation -- stays on the legacy path, no annotation. See docs/06_face_engine_redesign.md sec.18.",
+        "an annotation -- stays on the legacy path, no annotation. See docs/06_face_engine_redesign.md sec.18. "
+        "Phase 29: added to scoring using the neoclassical/Farkas 'mouth ~1.5x nose width' convention -- see "
+        "REF_NOSE_MOUTH_WIDTH_RATIO.",
     ),
     MetricDefinition(
         metric_id="jaw_to_face_width_ratio", label_ru="Точёная челюсть", category_path=("structural", "jaw", "jaw_to_face_width_ratio"),
-        view="front", unit="ratio", evidence_tier="folklore", reference_type="descriptive_only", include_in_score=False,
+        view="front", unit="ratio", evidence_tier="folklore", reference_type="psl_convention", include_in_score=True,
         dependencies=("jaw_left", "jaw_right", "cheekbone_left", "cheekbone_right"),
-        raw_fn=_raw_jaw_to_face_width_ratio, modifiability="partially_modifiable",
+        raw_fn=_raw_jaw_to_face_width_ratio, score_fn=score_jaw_to_face_width_ratio,
+        reference=REF_JAW_TO_FACE_WIDTH_RATIO, modifiability="partially_modifiable",
         notes="Bone width itself is non_modifiable, but perceived jaw definition also depends on facial fat percentage, which is modifiable -- classified partially_modifiable to reflect that real-world caveat, not because the skeletal width changes. "
         "Phase 6A: migrated onto FaceReferencePoints -- jaw/cheekbone bands identical to face_shape.py's, "
-        "cleanest migration candidate (no ambiguity). See docs/06_face_engine_redesign.md sec.18.",
+        "cleanest migration candidate (no ambiguity). See docs/06_face_engine_redesign.md sec.18. Phase 29: "
+        "added to scoring using the popular looksmax.org jaw-to-cheekbone convention -- see "
+        "REF_JAW_TO_FACE_WIDTH_RATIO for the no-single-consensus caveat.",
     ),
     MetricDefinition(
         metric_id="lip_ratio", label_ru="Пропорции губ", category_path=("harmony", "feature_proportions", "lip_ratio"),
-        view="front", unit="ratio", evidence_tier="folklore", reference_type="aesthetic_heuristic", include_in_score=False,
+        view="front", unit="ratio", evidence_tier="folklore", reference_type="psl_convention", include_in_score=True,
         dependencies=("lip_top", "lip_bottom", "mouth_left", "mouth_right"),
-        raw_fn=_raw_lip_ratio, modifiability="partially_modifiable",
+        raw_fn=_raw_lip_ratio, score_fn=score_lip_ratio, reference=REF_LIP_RATIO, modifiability="partially_modifiable",
         notes="Popular '1:1.6' target directly contradicted by a rating study (PMFA Journal 2024, n=307); underlying photogrammetric literature exists but disagrees between sources (1:1 vs ~1:1.7) -- neither is presented as the winner. partially_modifiable: dermal filler is a common real-world modification path (a cosmetic intervention, not a trainable behavior). "
         "Phase 6A: migrated onto FaceReferencePoints -- lip_seam_y already existed as a field with an "
         "IDENTICAL formula to legacy lip_ratio_points()'s seam_y, cleanest migration of all 11. "
-        "See docs/06_face_engine_redesign.md sec.18.",
+        "See docs/06_face_engine_redesign.md sec.18. Phase 29: added to scoring using the popular 'golden ratio "
+        "lips' 1:1.6 convention despite the documented research contradiction -- see REF_LIP_RATIO.",
     ),
     MetricDefinition(
         metric_id="philtrum_ratio", label_ru="Филтрум", category_path=("structural", "facial_proportions", "philtrum_ratio"),
@@ -671,22 +907,45 @@ REGISTRY: tuple[MetricDefinition, ...] = (
         dependencies=("lip_top", "subnasale", "nose_tip", "chin_menton"),
         raw_fn=_raw_philtrum_ratio, modifiability="non_modifiable",
         notes="Phase 6A: migrated onto FaceReferencePoints (uses chin_menton, NOT chin_pogonion -- matches "
-        "the legacy oval-argmax 'chin' concept, same as chin_height_ratio/lower_face_ratio). "
-        "See docs/06_face_engine_redesign.md sec.18.",
+        "the legacy oval-argmax 'chin' concept). See docs/06_face_engine_redesign.md sec.18. Phase 29 research "
+        "found no popular looksmax convention for THIS exact ratio (philtrum length / whole nose-to-chin face "
+        "height) -- the community's 'chin-to-philtrum' concept was instead used to redefine chin_height_ratio "
+        "(see that metric's raw_fn docstring), which reuses this same philtrum-length distance as its "
+        "denominator. philtrum_ratio itself stays informational-only: inventing a target for a ratio no "
+        "community source actually cites would be exactly the fabrication this project avoids.",
     ),
     MetricDefinition(
-        metric_id="chin_height_ratio", label_ru="Высота подбородка", category_path=("structural", "chin", "chin_height_ratio"),
-        view="profile", unit="ratio", evidence_tier="folklore", reference_type="descriptive_only", include_in_score=False,
-        dependencies=("lip_bottom", "nose_tip", "chin_menton"),
-        raw_fn=_raw_chin_height_ratio, modifiability="non_modifiable",
-        notes="Phase 6A: migrated onto FaceReferencePoints -- see docs/06_face_engine_redesign.md sec.18.",
+        metric_id="chin_height_ratio", label_ru="Высота подбородка (к филтруму)", category_path=("structural", "chin", "chin_height_ratio"),
+        view="profile", unit="ratio", evidence_tier="folklore", reference_type="psl_convention", include_in_score=True,
+        dependencies=("lip_bottom", "chin_menton", "subnasale", "lip_top"),
+        raw_fn=_raw_chin_height_ratio, score_fn=score_chin_height_ratio, reference=REF_CHIN_HEIGHT_RATIO,
+        modifiability="non_modifiable",
+        notes="Phase 6A: migrated onto FaceReferencePoints -- see docs/06_face_engine_redesign.md sec.18. "
+        "Phase 29: FORMULA REDEFINED from chin-height/whole-face-height to the popular looksmax.org "
+        "'chin-to-philtrum ratio' (chin height / philtrum length) -- see _raw_chin_height_ratio's docstring and "
+        "REF_CHIN_HEIGHT_RATIO. label_ru updated to reflect the new denominator; raw_value is NOT comparable to "
+        "pre-Phase-29 historical records.",
     ),
     MetricDefinition(
         metric_id="lower_face_ratio", label_ru="Нижняя треть лица", category_path=("structural", "chin", "lower_face_ratio"),
-        view="profile", unit="ratio", evidence_tier="folklore", reference_type="descriptive_only", include_in_score=False,
-        dependencies=("subnasale", "nose_tip", "chin_menton"),
-        raw_fn=_raw_lower_face_ratio, modifiability="non_modifiable",
-        notes="Phase 6A: migrated onto FaceReferencePoints -- see docs/06_face_engine_redesign.md sec.18.",
+        view="profile", unit="ratio", evidence_tier="folklore", reference_type="psl_convention", include_in_score=True,
+        dependencies=("subnasale", "chin_menton", "brow_left", "brow_right", "nose_tip"),
+        raw_fn=_raw_lower_face_ratio, score_fn=score_lower_face_ratio, reference=REF_LOWER_FACE_RATIO,
+        modifiability="non_modifiable",
+        notes="Phase 6A: migrated onto FaceReferencePoints -- see docs/06_face_engine_redesign.md sec.18. "
+        "Phase 29: FORMULA REDEFINED from subnasale-to-chin/nose_tip-to-chin to the popular looksmax.org "
+        "'masculine lower third' convention (subnasale-to-chin / hairline-to-chin) -- see "
+        "_raw_lower_face_ratio's docstring and REF_LOWER_FACE_RATIO. Requires a NEW dependency, "
+        "cv_pipeline.hair_segmentation (separate MediaPipe segmentation model), the first metric in this "
+        "registry needing image_bgr for anything beyond skin_homogeneity's pixel-color analysis. raw_value is "
+        "NOT comparable to pre-Phase-29 historical records.",
+        user_facing_description=(
+            "Доля нижней трети лица (от кончика носа до подбородка) от общей высоты лица (от линии роста волос "
+            "до подбородка). Популярная в looksmax-сообществах цель — 40-45% (более выраженная нижняя треть "
+            "считается «мужественной» чертой); классический канон равных третей (33%) считается более «женской» "
+            "пропорцией для этого же соотношения. Линия роста волос определяется отдельной моделью сегментации, "
+            "не всегда точно при чёлке или сложной причёске."
+        ),
     ),
 )
 

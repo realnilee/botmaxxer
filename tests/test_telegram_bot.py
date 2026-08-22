@@ -30,6 +30,8 @@ from telegram_bot.keyboards import (
     CB_RESTART,
     CB_RESUME,
     CB_RETRY,
+    CB_SEX_FEMALE,
+    CB_SEX_MALE,
     CB_START_ANALYSIS,
 )
 from telegram_bot.session import SessionManager
@@ -185,6 +187,117 @@ def db_path(tmp_path) -> Path:
 
 
 # ---------------------------------------------------------------------------
+# Sex prompt -- replaces the removed Phase 27 geometric auto-classifier
+# (cv_pipeline/sex_classification.py) with a direct question asked once per
+# session, before the first photo. See cv_pipeline/presentation.py's
+# build_analysis_result docstring for the product decision behind this.
+# ---------------------------------------------------------------------------
+
+def test_fresh_session_starts_at_waiting_for_sex(sessions):
+    assert sessions.get_or_create(200).state == UserState.WAITING_FOR_SEX
+
+
+def test_start_analysis_button_asks_for_sex(sessions):
+    callback = _make_callback(201, CB_START_ANALYSIS)
+    asyncio.run(handlers.cb_start_analysis(callback, sessions))
+
+    text, kwargs = callback.message.answer.call_args[0][0], callback.message.answer.call_args[1]
+    assert text == handlers.SEX_PROMPT_TEXT
+    assert kwargs.get("reply_markup") is not None
+    assert sessions.get(201).state == UserState.WAITING_FOR_SEX
+
+
+def test_cb_sex_male_records_sex_and_moves_to_waiting_for_front(sessions):
+    callback = _make_callback(202, CB_SEX_MALE)
+    asyncio.run(handlers.cb_sex_male(callback, sessions))
+
+    session = sessions.get(202)
+    assert session.sex == "male"
+    assert session.state == UserState.WAITING_FOR_FRONT
+    assert callback.message.answer.call_args[0][0] == handlers.WAITING_FOR_FRONT_HINT
+
+
+def test_cb_sex_female_records_sex_and_moves_to_waiting_for_front(sessions):
+    callback = _make_callback(203, CB_SEX_FEMALE)
+    asyncio.run(handlers.cb_sex_female(callback, sessions))
+
+    session = sessions.get(203)
+    assert session.sex == "female"
+    assert session.state == UserState.WAITING_FOR_FRONT
+
+
+def test_stale_sex_button_tap_does_not_rewrite_an_in_progress_session(sessions):
+    """A duplicate/late tap on a sex button (double-click, or a button from
+    a session the user has since moved past) must not silently overwrite an
+    already-chosen sex or replay the front-photo prompt out of order."""
+    session = sessions.get_or_create(204)
+    session.state = UserState.WAITING_FOR_PROFILE
+    session.sex = "female"
+    session.front_image = np.zeros((5, 5, 3), dtype=np.uint8)
+
+    callback = _make_callback(204, CB_SEX_MALE)
+    asyncio.run(handlers.cb_sex_male(callback, sessions))
+
+    session_after = sessions.get(204)
+    assert session_after.sex == "female"  # unchanged
+    assert session_after.state == UserState.WAITING_FOR_PROFILE  # unchanged
+    callback.message.answer.assert_not_awaited()
+
+
+def test_photo_sent_before_sex_answered_asks_for_sex_instead_of_processing(sessions, extractor_lock, db_path, monkeypatch):
+    run_analysis_mock = AsyncMock()
+    monkeypatch.setattr(handlers, "run_analysis", run_analysis_mock)
+    message = _make_message(205, photo_bytes=_valid_sized_jpeg_bytes())
+
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+
+    run_analysis_mock.assert_not_awaited()
+    assert message.answer.call_args[0][0] == handlers.SEX_PROMPT_TEXT
+    assert sessions.get(205).state == UserState.WAITING_FOR_SEX
+
+
+def test_document_sent_before_sex_answered_asks_for_sex_instead_of_processing(sessions, extractor_lock, db_path, monkeypatch):
+    run_analysis_mock = AsyncMock()
+    monkeypatch.setattr(handlers, "run_analysis", run_analysis_mock)
+    message = _make_document_message(206, document_bytes=_valid_sized_jpeg_bytes())
+
+    asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+
+    run_analysis_mock.assert_not_awaited()
+    assert message.answer.call_args[0][0] == handlers.SEX_PROMPT_TEXT
+    assert sessions.get(206).state == UserState.WAITING_FOR_SEX
+
+
+def test_resume_prompt_for_waiting_for_sex_shows_sex_keyboard(sessions):
+    session = sessions.get_or_create(207)
+    assert session.state == UserState.WAITING_FOR_SEX
+    callback = _make_callback(207, CB_RESUME)
+
+    asyncio.run(handlers.cb_resume(callback, sessions))
+
+    text, kwargs = callback.message.answer.call_args[0][0], callback.message.answer.call_args[1]
+    assert text == handlers.SEX_PROMPT_TEXT
+    assert kwargs.get("reply_markup") is not None
+
+
+def test_sex_selected_is_forwarded_into_run_analysis(sessions, extractor_lock, db_path, monkeypatch):
+    """End-to-end wiring check (mocked run_analysis): whatever sex the user
+    picked earlier in THIS session must reach run_analysis unchanged when
+    the front photo is finally processed."""
+    run_analysis_mock = AsyncMock(return_value=_fake_result(front_ok=True))
+    monkeypatch.setattr(handlers, "run_analysis", run_analysis_mock)
+
+    sex_callback = _make_callback(208, CB_SEX_FEMALE)
+    asyncio.run(handlers.cb_sex_female(sex_callback, sessions))
+
+    message = _make_message(208, photo_bytes=_valid_sized_jpeg_bytes())
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+
+    run_analysis_mock.assert_awaited_once()
+    assert run_analysis_mock.call_args.kwargs.get("sex") == "female"
+
+
+# ---------------------------------------------------------------------------
 # /start -- greeting, idempotent resume
 # ---------------------------------------------------------------------------
 
@@ -204,7 +317,11 @@ def test_start_resets_session_and_sends_greeting(sessions):
     menu_text, menu_kwargs = message.answer.call_args_list[1][0][0], message.answer.call_args_list[1][1]
     assert menu_text == handlers.MAIN_MENU_HINT_TEXT
     assert menu_kwargs.get("reply_markup") is not None
-    assert sessions.get(1).state == UserState.WAITING_FOR_FRONT
+    # A fresh session asks sex before anything else -- see
+    # telegram_bot/session.py's Session.state default and
+    # cv_pipeline/presentation.py's build_analysis_result docstring for why
+    # (self-report replaced the removed Phase 27 geometric auto-classifier).
+    assert sessions.get(1).state == UserState.WAITING_FOR_SEX
 
 
 def test_start_is_idempotent_when_front_already_submitted(sessions):
@@ -268,9 +385,12 @@ def test_menu_new_analysis_button_resets_session_like_restart(sessions):
     message = _make_message(42, text=MENU_NEW_ANALYSIS_TEXT)
     asyncio.run(handlers.menu_new_analysis(message, sessions))
 
-    assert message.answer.call_args[0][0] == handlers.RESTART_TEXT
+    # cmd_restart now sends RESTART_TEXT followed by the sex prompt -- see
+    # handlers.cmd_restart.
+    assert message.answer.call_args_list[0][0][0] == handlers.RESTART_TEXT
+    assert message.answer.call_args_list[1][0][0] == handlers.SEX_PROMPT_TEXT
     fresh = sessions.get(42)
-    assert fresh.state == UserState.WAITING_FOR_FRONT
+    assert fresh.state == UserState.WAITING_FOR_SEX
     assert fresh.front_image is None
 
 
@@ -316,9 +436,10 @@ def test_restart_clears_and_resets_session(sessions):
     message = _make_message(4)
     asyncio.run(handlers.cmd_restart(message, sessions))
 
-    assert message.answer.call_args[0][0] == handlers.RESTART_TEXT
+    assert message.answer.call_args_list[0][0][0] == handlers.RESTART_TEXT
+    assert message.answer.call_args_list[1][0][0] == handlers.SEX_PROMPT_TEXT
     fresh = sessions.get(4)
-    assert fresh.state == UserState.WAITING_FOR_FRONT
+    assert fresh.state == UserState.WAITING_FOR_SEX
     assert fresh.front_image is None
 
 
@@ -349,7 +470,7 @@ def test_callback_restart_resets_session(sessions):
     asyncio.run(handlers.cb_restart(callback, sessions))
 
     callback.answer.assert_awaited_once()
-    assert sessions.get(6).state == UserState.WAITING_FOR_FRONT
+    assert sessions.get(6).state == UserState.WAITING_FOR_SEX
     assert sessions.get(6).front_image is None
 
 
@@ -403,6 +524,7 @@ def test_callback_continue_front_only_triggers_finalize(sessions, extractor_lock
 
 def test_front_photo_accepted_moves_to_waiting_for_profile(sessions, extractor_lock, db_path, monkeypatch):
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=_fake_result(front_ok=True)))
+    sessions.get_or_create(10).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     message = _make_message(10, photo_bytes=_valid_sized_jpeg_bytes())
 
     asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
@@ -417,6 +539,7 @@ def test_front_photo_accepted_moves_to_waiting_for_profile(sessions, extractor_l
 
 def test_front_rejected_shows_readable_reason_and_stays_waiting(sessions, extractor_lock, db_path, monkeypatch):
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=_fake_result(front_ok=False)))
+    sessions.get_or_create(11).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     message = _make_message(11, photo_bytes=_valid_sized_jpeg_bytes())
 
     asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
@@ -436,6 +559,7 @@ def test_front_rejected_via_real_quality_gate_no_mediapipe_needed(db_path):
     for a guaranteed quality-gate rejection, proving the Telegram layer
     reads real rejection data, not a mock."""
     sessions_local = SessionManager()
+    sessions_local.get_or_create(30).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     lock = asyncio.Lock()
     message = _make_message(30, photo_bytes=_tiny_black_jpeg_bytes())
 
@@ -533,7 +657,7 @@ def test_analyze_face_called_once_with_both_images(monkeypatch, extractor_lock):
     result = asyncio.run(services.run_analysis(front_arr, profile_arr, extractor=extractor, extractor_lock=extractor_lock, embed_images=True))
 
     fake_analyze.assert_called_once_with(
-        front_arr, profile_arr, extractor=extractor, profile_fallback_extractor=None, embed_images=True,
+        front_arr, profile_arr, extractor=extractor, profile_fallback_extractor=None, embed_images=True, sex=None,
     )
     assert result is fake_analyze.return_value
 
@@ -742,6 +866,7 @@ def test_progress_message_moves_through_expected_states(sessions, extractor_lock
 
 def test_unexpected_analysis_exception_gives_safe_message(sessions, extractor_lock, db_path, monkeypatch):
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(side_effect=RuntimeError("boom -- internal detail")))
+    sessions.get_or_create(18).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     message = _make_message(18, photo_bytes=_valid_sized_jpeg_bytes())
 
     asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
@@ -830,6 +955,7 @@ def test_html_report_sent_is_real_valid_html_with_no_raw_finding_keys(sessions, 
 
     front_bytes = open(PHOTOS_DIR / "front.jpg", "rb").read()
     profile_bytes = open(PHOTOS_DIR / "profile.jpg", "rb").read()
+    sessions.get_or_create(62).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
 
     with FaceLandmarkExtractor() as extractor:
         m1 = _make_message(62, photo_bytes=front_bytes)
@@ -891,6 +1017,7 @@ def test_non_photo_message_gets_friendly_prompt():
 
 
 def test_undecodable_photo_bytes_gets_friendly_prompt(sessions, extractor_lock, db_path):
+    sessions.get_or_create(24).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     message = _make_message(24, photo_bytes=b"this is not an image at all")
     asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
     assert message.answer.call_args[0][0] == handlers.INVALID_CONTENT_TEXT
@@ -911,6 +1038,7 @@ def test_photo_while_already_processing_is_told_to_wait(sessions, extractor_lock
 
 def test_document_with_valid_image_is_accepted_as_front(sessions, extractor_lock, db_path, monkeypatch):
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=_fake_result(front_ok=True)))
+    sessions.get_or_create(70).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     message = _make_document_message(70, document_bytes=_valid_sized_jpeg_bytes(), mime_type="image/jpeg", file_name="original.jpg")
 
     asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
@@ -924,6 +1052,7 @@ def test_document_accepted_by_extension_when_mime_type_missing(sessions, extract
     """Some clients omit mime_type on a document -- the file_name extension
     alone must be enough to accept a real image."""
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=_fake_result(front_ok=True)))
+    sessions.get_or_create(71).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     message = _make_document_message(71, document_bytes=_valid_sized_jpeg_bytes(), mime_type=None, file_name="original.JPG")
 
     asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
@@ -936,6 +1065,7 @@ def test_document_png_is_accepted(sessions, extractor_lock, db_path, monkeypatch
     import cv2
 
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=_fake_result(front_ok=True)))
+    sessions.get_or_create(76).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     array = np.full((500, 500, 3), 128, dtype=np.uint8)
     ok, buffer = cv2.imencode(".png", array)
     assert ok
@@ -951,6 +1081,7 @@ def test_document_webp_is_accepted(sessions, extractor_lock, db_path, monkeypatc
     import cv2
 
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=_fake_result(front_ok=True)))
+    sessions.get_or_create(77).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     array = np.full((500, 500, 3), 128, dtype=np.uint8)
     ok, buffer = cv2.imencode(".webp", array)
     assert ok
@@ -967,6 +1098,7 @@ def test_document_too_large_for_telegram_gets_safe_message_not_crash(sessions, e
     get_file (a real aiogram/Bot-API-level exception, not something this
     code can prevent) -- the existing generic except-Exception branch in
     handle_document must degrade to a safe message, never a raw traceback."""
+    sessions.get_or_create(78).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     message = _make_document_message(78, document_bytes=_valid_sized_jpeg_bytes(), mime_type="image/jpeg", file_name="huge.jpg")
     message.bot.get_file = AsyncMock(side_effect=Exception("file is too big"))
 
@@ -977,6 +1109,7 @@ def test_document_too_large_for_telegram_gets_safe_message_not_crash(sessions, e
 
 
 def test_document_with_unsupported_type_is_rejected_without_downloading(sessions, extractor_lock, db_path):
+    sessions.get_or_create(72).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     message = _make_document_message(72, document_bytes=b"%PDF-1.4 not an image", mime_type="application/pdf", file_name="report.pdf")
 
     asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
@@ -987,6 +1120,7 @@ def test_document_with_unsupported_type_is_rejected_without_downloading(sessions
 
 
 def test_document_with_undecodable_bytes_but_valid_extension_gets_friendly_prompt(sessions, extractor_lock, db_path):
+    sessions.get_or_create(73).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     message = _make_document_message(73, document_bytes=b"this is not an image at all", mime_type="image/jpeg", file_name="broken.jpg")
 
     asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
@@ -1172,7 +1306,12 @@ def test_full_telegram_conversation_start_to_html(tmp_path, db_path, monkeypatch
         user_id = 777
         m0 = _make_message(user_id)
         asyncio.run(handlers.cmd_start(m0, sessions))
+        assert sessions.get(user_id).state == UserState.WAITING_FOR_SEX
+
+        sex_callback = _make_callback(user_id, CB_SEX_MALE)
+        asyncio.run(handlers.cb_sex_male(sex_callback, sessions))
         assert sessions.get(user_id).state == UserState.WAITING_FOR_FRONT
+        assert sessions.get(user_id).sex == "male"
 
         front_bytes = open(PHOTOS_DIR / "front.jpg", "rb").read()
         m1 = _make_message(user_id, photo_bytes=front_bytes)

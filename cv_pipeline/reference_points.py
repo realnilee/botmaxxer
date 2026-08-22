@@ -342,26 +342,34 @@ def resolve_reference_points(landmarks_px: np.ndarray, view: View) -> FaceRefere
     right_mask = oval[:, 0] > midline_x
     left_mask = oval[:, 0] < midline_x
 
-    # k=8 (not the module's usual k=3): found DURING Phase 23 testing that
-    # gonion/ramus_ref's candidate pool is small (~10 points for a typical
-    # profile oval), so k=3 averages only the top 3 of ~10 -- a 1-2 degree
-    # roll perturbation was enough to swap which points rank in that
-    # narrow top-3 window, producing an 87-95px discontinuous jump (the
-    # same FAMILY of bug Phase 3.5 already found and fixed for lip_top/
-    # nose_tip via robust_extreme_point averaging -- this is that same
-    # fix, tuned for this specific, much smaller candidate pool). Measured
-    # k=8 roughly halves the jump (to ~38-45px); k=12+ does not improve
-    # further since it saturates at "average the whole ~10-point pool" --
-    # the residual instability past that point comes from points crossing
-    # the gonion_band_mask/side_mask BOUNDARY itself under rotation, a
-    # deeper limitation of the hard spatial-band approach that a larger k
-    # cannot fix, and is out of scope for this phase (flagged in the final
-    # report, not silently accepted as "solved").
+    # k=2 (Phase 28 revision -- was k=8 from Phase 23, see git history for
+    # the superseded rationale). Phase 23's k=8 choice was validated only
+    # against ROLL-PERTURBATION JITTER on one real profile test photo
+    # ("halves the jump to ~38-45px"), which is real but was never checked
+    # against the OTHER thing k controls: how far averaging pulls the point
+    # away from the true widest-point extremum. A 2026-08-21 audit (FFHQ
+    # sample, 100 real front-view faces, see docs/06_face_engine_redesign.md
+    # sec.34 for the full measurement) found k=8's jitter improvement over
+    # k=1 is marginal (median 10.0px vs. 10.6px -- ~6% better) while its
+    # offset from the true k=1 extremum is severe (median 94.4px) --
+    # visually confirmed on multiple real photos: k=8's gonion/ramus_ref
+    # collapses toward the mouth-corner/beard region instead of sitting at
+    # the visible jaw angle near the ear. k=2 gives nearly all of k=8's
+    # jitter benefit (median 10.4px, ~2% worse than k=8) at a fraction of
+    # the extremum offset (median 16.4px vs. 94.4px) -- confirmed visually
+    # to sit at the same anatomically-plausible position as k=1 across every
+    # photo checked. Re-verified on this project's own real profile.jpg/
+    # front.jpg test photos (the same photos Phase 23 used): gonial_angle
+    # shifts only ~3 degrees between k=1/k=2/k=8 there (profile: 141.7 / 138.1
+    # / 138.9), i.e. the profile-view geometry Phase 23 actually tuned k=8
+    # for was never as k-sensitive as the front-view geometry this audit
+    # tested -- k=2 is the better choice in BOTH views, not a regression for
+    # either.
     def _gonion(side_mask: np.ndarray) -> np.ndarray:
         candidates = oval[side_mask & gonion_band_mask]
         if len(candidates) == 0:
             candidates = oval[side_mask]
-        return robust_extreme_point(candidates, np.abs(candidates[:, 0] - midline_x), k=min(8, len(candidates)))
+        return robust_extreme_point(candidates, np.abs(candidates[:, 0] - midline_x), k=min(2, len(candidates)))
 
     def _ramus_ref(side_mask: np.ndarray) -> np.ndarray:
         candidates = oval[side_mask & ramus_band_mask]
@@ -374,7 +382,7 @@ def resolve_reference_points(landmarks_px: np.ndarray, view: View) -> FaceRefere
             candidates = oval[side_mask & ~gonion_band_mask]
         if len(candidates) == 0:
             candidates = oval[side_mask]
-        return robust_extreme_point(candidates, np.abs(candidates[:, 0] - midline_x), k=min(8, len(candidates)))  # see _gonion's k=8 comment above -- same reasoning
+        return robust_extreme_point(candidates, np.abs(candidates[:, 0] - midline_x), k=min(2, len(candidates)))  # see _gonion's k=2 comment above -- same reasoning
 
     gonion_right = _gonion(right_mask)
     gonion_left = _gonion(left_mask)
