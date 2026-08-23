@@ -112,6 +112,7 @@ def _make_message(user_id: int, *, photo_bytes: Optional[bytes] = None, text: Op
     # received and edited.
     message.answer = AsyncMock(return_value=_make_progress_message())
     message.answer_document = AsyncMock()
+    message.answer_photo = AsyncMock()
     return message
 
 
@@ -263,6 +264,43 @@ def test_cb_sex_male_records_sex_and_moves_to_waiting_for_front(sessions):
     session = sessions.get(202)
     assert session.sex == "male"
     assert session.state == UserState.WAITING_FOR_FRONT
+    assert callback.message.answer.call_args[0][0] == handlers.WAITING_FOR_FRONT_HINT
+
+
+def test_sex_selection_sends_photo_instructions_before_the_front_prompt(sessions):
+    """Pre-launch UX gap fix: a visual onboarding guide (photo_instructions.png,
+    good/bad examples for both anfas and profile) is sent once, right after
+    sex selection and before WAITING_FOR_FRONT_HINT -- see
+    handlers._send_photo_instructions."""
+    callback = _make_callback(2021, CB_SEX_MALE)
+    sessions.get_or_create(2021).state = UserState.WAITING_FOR_SEX
+    asyncio.run(handlers.cb_sex_male(callback, sessions))
+
+    callback.message.answer_photo.assert_awaited_once()
+    call = callback.message.answer_photo.call_args
+    assert call.kwargs.get("caption") == handlers.PHOTO_INSTRUCTIONS_CAPTION
+
+
+def test_photo_instructions_image_file_exists():
+    """Regression guard: the onboarding image must actually ship with the
+    repo (media/ is not gitignored) -- a missing file would silently
+    degrade to the fallback-only text prompt in production without any
+    test catching it, since _send_photo_instructions swallows that failure
+    by design (see test_photo_instructions_failure_does_not_block_the_front_prompt)."""
+    assert handlers.PHOTO_INSTRUCTIONS_IMAGE.exists()
+    assert handlers.PHOTO_INSTRUCTIONS_IMAGE.stat().st_size > 0
+
+
+def test_photo_instructions_failure_does_not_block_the_front_prompt(sessions):
+    """A missing/unreadable image file must never block the actual analysis
+    flow -- only the instructional nicety on top of it (see
+    _send_photo_instructions' own docstring)."""
+    callback = _make_callback(2022, CB_SEX_MALE)
+    sessions.get_or_create(2022).state = UserState.WAITING_FOR_SEX
+    callback.message.answer_photo.side_effect = Exception("boom")
+    asyncio.run(handlers.cb_sex_male(callback, sessions))
+
+    assert sessions.get(2022).state == UserState.WAITING_FOR_FRONT
     assert callback.message.answer.call_args[0][0] == handlers.WAITING_FOR_FRONT_HINT
 
 

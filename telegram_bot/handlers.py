@@ -214,6 +214,29 @@ DUPLICATE_FRONT_TEXT = "Я уже получил анфас.\n\nТы можеш�
 WAITING_FOR_PROFILE_HINT = "Жду фото в профиль 📸, либо выбери один из вариантов:"
 WAITING_FOR_FRONT_HINT = "Отправь фотографию лица анфас 📸"
 
+# Pre-launch UX gap (audit finding): a visual onboarding guide was
+# completely absent -- users only ever saw text instructions, never
+# examples of what "good"/"bad" actually look like. Shown ONCE per
+# session, right after sex selection (_accept_sex below) and before the
+# first photo prompt -- not repeated on /resume (see _prompt_for_state,
+# which deliberately does NOT re-show it) since a returning user already
+# saw it once in this same session.
+PHOTO_INSTRUCTIONS_IMAGE = Path(__file__).resolve().parent.parent / "media" / "photo_instructions.png"
+PHOTO_INSTRUCTIONS_CAPTION = (
+    "📸 Как правильно сфотографироваться\n\n"
+    "Анфас:\n"
+    "• смотри прямо в камеру, без наклона и поворота головы;\n"
+    "• лицо полностью в кадре, ровное нейтральное выражение;\n"
+    "• хорошее ровное освещение, без резких теней;\n"
+    "• без очков, волосы не закрывают лицо.\n\n"
+    "Профиль:\n"
+    "• строго сбоку (не 3/4), камера на уровне глаз;\n"
+    "• видны контуры носа, губ и подбородка;\n"
+    "• волосы не закрывают лицо и линию челюсти;\n"
+    "• без наушников и головных уборов.\n\n"
+    "Светлый ровный фон и хорошее качество фото — без сильного сжатия и фильтров."
+)
+
 PROGRESS_QUALITY = "🔍 Проверяю качество..."
 PROGRESS_ANALYZING = "🧠 Оцениваю лицо..."
 PROGRESS_SCORING = "📊 Рассчитываю показатели..."
@@ -638,6 +661,17 @@ async def cb_start_analysis(callback: CallbackQuery, sessions: SessionManager, d
     await _consent_or_sex_prompt(callback.message, sessions, db_path, callback.from_user.id)
 
 
+async def _send_photo_instructions(chat: Message, user_id: int) -> None:
+    """Best-effort visual onboarding (see PHOTO_INSTRUCTIONS_IMAGE's
+    docstring) -- a missing/unreadable image file must never block the
+    actual analysis flow, only the instructional nicety on top of it, so
+    any failure here is logged and swallowed rather than propagated."""
+    try:
+        await chat.answer_photo(FSInputFile(PHOTO_INSTRUCTIONS_IMAGE), caption=PHOTO_INSTRUCTIONS_CAPTION)
+    except Exception:
+        logger.exception("user_id=%s event=photo_instructions_failed", user_id)
+
+
 async def _accept_sex(callback: CallbackQuery, sessions: SessionManager, sex: str) -> None:
     """Shared by cb_sex_male/cb_sex_female. Only ever writes session.sex if
     the session is still genuinely waiting for it -- a stale/duplicate
@@ -652,6 +686,7 @@ async def _accept_sex(callback: CallbackQuery, sessions: SessionManager, sex: st
     session.sex = sex
     session.state = UserState.WAITING_FOR_FRONT
     logger.info("user_id=%s event=sex_selected sex=%s", user_id, sex)
+    await _send_photo_instructions(callback.message, user_id)
     await callback.message.answer(WAITING_FOR_FRONT_HINT)
 
 

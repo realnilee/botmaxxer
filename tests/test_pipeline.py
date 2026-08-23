@@ -55,6 +55,58 @@ class TestOnRealPhotos:
         assert result.status == "rejected"
         assert result.rejection.stage == "angle_mismatch"
 
+    def test_angle_mismatch_rejection_carries_the_actual_yaw_value(self, extractor):
+        """Phase 30 fix: PhotoRejection used to have no structured
+        yaw_degrees field at all -- the real number that TRIGGERED an
+        angle_mismatch rejection was computed but only ever embedded as
+        text inside `reasons` (e.g. '...(yaw=61.1°)'), so every downstream
+        reader (telegram_bot/handlers.py's event=profile_rejected log line,
+        via cv_pipeline.presentation.build_photo_metadata) saw yaw=None
+        regardless of the real value, making the log useless for diagnosing
+        which angle a rejected photo actually was. A front photo sent when
+        profile was expected has a real, near-zero yaw (it IS a front
+        photo) -- checked against front_yaw_max_degrees rather than an
+        exact value, since the precise number is a MediaPipe pose-matrix
+        reading, not a fixed constant this test should hardcode."""
+        from cv_pipeline.config import DEFAULT_CONFIG
+
+        img = load_image_bgr(PHOTOS_DIR / "front.jpg")
+        result = analyze_face_photo(img, "profile", extractor)
+        assert result.status == "rejected"
+        assert result.rejection.stage == "angle_mismatch"
+        assert result.rejection.yaw_degrees is not None
+        assert abs(result.rejection.yaw_degrees) <= DEFAULT_CONFIG.framing.front_yaw_max_degrees
+
+    def test_non_angle_mismatch_rejections_carry_no_yaw(self, extractor):
+        """The other rejection stages ("quality", "face_detection",
+        "excessive_tilt") never compute a meaningful yaw -- PhotoRejection.
+        yaw_degrees must stay None for them, not silently default to some
+        other value. A pure-noise image reliably rejects at "quality" or
+        "face_detection" before any pose_matrix could exist."""
+        noise = np.random.default_rng(7).integers(0, 255, size=(1280, 960, 3), dtype=np.uint8)
+        result = analyze_face_photo(noise, "profile", extractor)
+        assert result.status == "rejected"
+        assert result.rejection.stage in ("quality", "face_detection")
+        assert result.rejection.yaw_degrees is None
+
+    def test_build_photo_metadata_surfaces_the_rejection_yaw(self, extractor):
+        """The actual observed bug (a real Telegram bot log showing
+        'event=profile_rejected stage=angle_mismatch yaw=None') happened at
+        THIS layer, not analyze_face_photo directly -- build_photo_metadata
+        used to hardcode yaw_degrees=None for every rejected PhotoResult
+        regardless of what PhotoRejection carried. This is the same check
+        as test_angle_mismatch_rejection_carries_the_actual_yaw_value above,
+        but through the actual presentation-layer function
+        telegram_bot/handlers.py calls before logging."""
+        from cv_pipeline.presentation import build_photo_metadata
+
+        img = load_image_bgr(PHOTOS_DIR / "front.jpg")
+        result = analyze_face_photo(img, "profile", extractor)
+        metadata = build_photo_metadata(result, "profile")
+        assert metadata.rejected is True
+        assert metadata.rejection_stage == "angle_mismatch"
+        assert metadata.yaw_degrees is not None
+
     def test_profile_metrics_are_not_degenerate(self, extractor):
         """Regression guard for the Phase 2 roll-alignment bug: applying
         eye-line roll correction to a profile photo (where the far eye is
@@ -188,6 +240,51 @@ class TestPhase22ProfileDetectionFallback:
         result = analyze_face_photo(img, "profile", extractor, profile_fallback_extractor=profile_fallback_extractor)
         assert result.status == "ok"
         assert result.analysis.detection_pass == "primary"
+
+    def test_small_face_in_a_large_frame_recovered_via_face_crop_pass(self, extractor, profile_fallback_extractor):
+        """Phase 30 (real user-reported bug, not a synthetic variant like
+        the Telegram-compression tests above): a clean, unobstructed,
+        near-90-degree profile photo where the face occupies only a small
+        fraction of a large (1920x2560) frame -- confirmed to fail BOTH the
+        primary and low-confidence extractors at native resolution AND at
+        every whole-image upscale factor passes 2-4 already try (none of
+        them change the face's size relative to the frame, only the
+        frame's absolute size). Pass 5 (crop to a Haar-cascade-located face
+        region, then retry MediaPipe on the crop alone) is the only pass
+        that recovers this specific photo -- see PROFILE_FALLBACK_CROP_
+        MARGIN_RATIO's docstring in pipeline.py for the full diagnosis."""
+        img = load_image_bgr(PHOTOS_DIR / "profile2.jpg")
+        result = analyze_face_photo(img, "profile", extractor, profile_fallback_extractor=profile_fallback_extractor)
+        assert result.status == "ok"
+        assert result.analysis.detected_angle_bucket == "profile"
+        assert result.analysis.detection_pass == "profile_fallback_face_crop"
+
+    def test_face_crop_pass_reprojects_landmarks_onto_the_original_image(self, extractor, profile_fallback_extractor):
+        """Regression guard for the crop-reprojection math specifically
+        (cv_pipeline/pipeline.py's crop_offset_x/y + crop_w/h handling): a
+        detection made on a crop must land its landmarks back in the
+        ORIGINAL image's pixel space, not the crop's own smaller space --
+        if the offset/scale were wrong, gonion/menton would resolve to
+        physically implausible (e.g. off-face, or scaled-down-toward-the-
+        crop-origin) coordinates while the pipeline still reports success.
+        Checked directly against the image bounds and basic anatomical
+        ordering, the same style test_jaw_points_sit_on_the_lower_face_
+        not_inside_the_cheek (test_front_geometry_calibration.py) already
+        uses for a different view."""
+        img = load_image_bgr(PHOTOS_DIR / "profile2.jpg")
+        result = analyze_face_photo(img, "profile", extractor, profile_fallback_extractor=profile_fallback_extractor)
+        assert result.analysis.detection_pass == "profile_fallback_face_crop"
+        points = result.analysis.reference_points
+        h, w = img.shape[:2]
+        for name in ("gonion_left", "gonion_right", "chin_menton", "nose_tip"):
+            point = getattr(points, name)
+            assert point is not None
+            x, y = point
+            assert 0 <= x <= w, f"{name}.x={x} outside original image width {w} -- crop reprojection is wrong"
+            assert 0 <= y <= h, f"{name}.y={y} outside original image height {h} -- crop reprojection is wrong"
+        # chin sits below the jaw angle -- coarse but real anatomical sanity,
+        # would fail if the crop's own coordinate frame leaked through unscaled.
+        assert points.chin_menton[1] > points.gonion_left[1]
 
     def test_telegram_compressed_profile_recovered_via_low_confidence_pass(self, extractor, profile_fallback_extractor):
         """This exact resize+quality combo failed face_detection entirely

@@ -118,6 +118,29 @@ class TestFrontOnRealPhoto:
         assert points.jaw_left[1] > points.cheekbone_left[1]
         assert points.jaw_right[1] > points.cheekbone_right[1]
 
+    def test_cheekbone_sits_below_the_eye_not_at_temple_height(self, front_data):
+        """Phase 30 regression guard: cheekbone_left/right used to be
+        resolved via a band-extreme search on the sparse FACE_OVAL_INDICES
+        contour (0.35-0.55 of face height), which on real user-uploaded
+        photos was found to land near the temple/outer-eye-corner instead
+        of the true zygomatic prominence -- see reference_points.py's
+        CHEEKBONE_LEFT_INDEX/CHEEKBONE_RIGHT_INDEX docstring for the fix
+        (fixed mesh landmarks 116/345, verified as an exact mirror pair via
+        MediaPipe's own canonical_face_model.obj topology). This test
+        locks in the anatomical ordering that was previously violated:
+        the cheekbone must sit clearly BELOW the eye's lower rim, not
+        level with or above it."""
+        _metrics, points, _lm = front_data
+        eye_left_bottom_y = max(points.eye_left_inner[1], points.eye_left_outer[1])
+        eye_right_bottom_y = max(points.eye_right_inner[1], points.eye_right_outer[1])
+        assert points.cheekbone_left[1] > eye_left_bottom_y
+        assert points.cheekbone_right[1] > eye_right_bottom_y
+        # and it must still sit clearly above the jaw -- the two points
+        # collapsing together would be the OTHER failure mode this phase's
+        # bug report described.
+        assert points.cheekbone_left[1] < points.jaw_left[1]
+        assert points.cheekbone_right[1] < points.jaw_right[1]
+
     # -----------------------------------------------------------------
     # 3. Mirror invariance (symmetry) + left/right swap
     # -----------------------------------------------------------------

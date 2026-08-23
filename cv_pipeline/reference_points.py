@@ -75,6 +75,35 @@ View = Literal["front", "profile", "three_quarter"]
 GLABELLA_INDEX = 9
 NASION_INDEX = 168
 
+# Phase 30 fix: cheekbone_left/right used to be resolved via
+# _band_extreme_points (widest point of the sparse FACE_OVAL_INDICES
+# contour within a 0.35-0.55 face-height y-band) -- found, via real user
+# reports on deployed photos plus a targeted visual audit on 2 real front
+# photos (test_photos/front.jpg, and a second real photo added for this
+# fix), to systematically land near the temple/outer-eye-corner area
+# instead of the actual zygomatic prominence (which sits lower, roughly
+# level with the eye's lower rim / nose ala). Root cause: FACE_OVAL_INDICES
+# is a sparse ~36-point boundary contour, and the 0.35-0.55 band on it can
+# be nearly empty or dominated by points from outside the true cheekbone
+# region, with _band_extreme_points falling back to the whole band/oval
+# when a side is empty (see that function's own docstring) -- a genuinely
+# wrong point, not a precision tradeoff.
+#
+# Fixed the same way GLABELLA_INDEX/NASION_INDEX above already are: a
+# single fixed landmark from the FULL 468-point mesh (not the sparse oval
+# subset), chosen after a visual scan of the lateral mid-face zone on 2
+# real front photos landed consistently on the true cheekbone prominence,
+# then verified as an EXACT mirror pair (not a guessed number) via
+# MediaPipe's own published canonical_face_model.obj 3D topology --
+# reflecting vertex 345's (x,y,z) across the x=0 midsagittal plane lands
+# on vertex 116 with zero residual distance, confirming they are the same
+# anatomical point on opposite sides of the canonical face mesh.
+# CHEEKBONE_LEFT_INDEX/CHEEKBONE_RIGHT_INDEX follow this file's own
+# image-space left/right convention (x < midline_x = "left"), same as
+# _band_extreme_points and jaw_left/right/forehead_left/right below.
+CHEEKBONE_LEFT_INDEX = 116
+CHEEKBONE_RIGHT_INDEX = 345
+
 
 def _symmetry_midline_x(landmarks_px: np.ndarray) -> float:
     return float(landmarks_px[FACE_OVAL_INDICES, 0].mean())
@@ -391,7 +420,11 @@ def resolve_reference_points(landmarks_px: np.ndarray, view: View) -> FaceRefere
 
     y_min = y_min_oval
     forehead_left, forehead_right = _band_extreme_points(oval, y_min + face_length * 0.05, y_min + face_length * 0.25, midline_x)
-    cheekbone_left, cheekbone_right = _band_extreme_points(oval, y_min + face_length * 0.35, y_min + face_length * 0.55, midline_x)
+    # Phase 30 fix: fixed mesh landmarks, not a band-extreme search on the
+    # sparse oval contour -- see CHEEKBONE_LEFT_INDEX/CHEEKBONE_RIGHT_INDEX's
+    # docstring above for why.
+    cheekbone_left = landmarks_px[CHEEKBONE_LEFT_INDEX, :2]
+    cheekbone_right = landmarks_px[CHEEKBONE_RIGHT_INDEX, :2]
     jaw_left, jaw_right = _band_extreme_points(oval, y_min + face_length * 0.75, y_min + face_length * 0.95, midline_x)
 
     return FaceReferencePoints(

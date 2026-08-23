@@ -97,7 +97,13 @@ def build_photo_metadata(photo_result: Optional[FacePhotoResult], view: str) -> 
         return PhotoMetadata(
             view=view, rejected=True, rejection_stage=photo_result.rejection.stage,
             rejection_reasons=tuple(photo_result.rejection.reasons),
-            roll_degrees=None, yaw_degrees=None, detected_angle_bucket=None, has_facial_hair=None,
+            # Phase 30 fix: yaw_degrees now comes from the rejection itself
+            # (populated only for stage="angle_mismatch", see
+            # PhotoRejection's own docstring) instead of being hardcoded to
+            # None regardless of what was actually measured -- every other
+            # field here stays None/empty because analysis never ran far
+            # enough to produce them for a rejected photo.
+            roll_degrees=None, yaw_degrees=photo_result.rejection.yaw_degrees, detected_angle_bucket=None, has_facial_hair=None,
             soft_flags=(), quality_margin=None, profile_tilt_degrees=None, measurement_coverage=None,
         )
     analysis = photo_result.analysis

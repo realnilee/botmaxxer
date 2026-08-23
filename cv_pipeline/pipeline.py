@@ -92,12 +92,46 @@ PROFILE_FALLBACK_UPSCALE_FACTOR = 1.5
 # reported honestly in the Phase 22 report rather than rounded up to "solved".
 PROFILE_FALLBACK_COMBINED_UPSCALE_FACTOR = 2.5
 
+# Pass 5 (Phase 30, face-crop retry): passes 2-4 all resize the WHOLE
+# frame -- none of them change the face's SIZE RELATIVE TO THE FRAME, so
+# none of them help when detection fails specifically because the face
+# occupies a small fraction of a large, busy image (lots of background/
+# body). Confirmed as a real, distinct failure mode on a real user-reported
+# photo (a clean, unobstructed, near-90-degree profile shot MediaPipe's
+# primary AND low-confidence extractors both failed on at full resolution
+# AND at every whole-image upscale factor already tried): an independent
+# classical detector (OpenCV's bundled Haar cascade, already a transitive
+# dependency via opencv-python, no new package) found the face's rough
+# location on the very same full frame without difficulty, and once that
+# region was cropped out (with margin) and fed to MediaPipe alone, primary
+# detection succeeded immediately. Pass 5 mirrors this: run BOTH the
+# frontal and profile Haar cascades (a profile shot's silhouette matches
+# the profile cascade far better than the frontal one), take the largest
+# hit, crop with a generous margin, and retry MediaPipe on that crop only.
+# Deliberately the LAST pass (only tried once passes 1-4 all failed) since
+# Haar cascades have their own false-positive risk on non-face content --
+# using it only as a last resort, on an already-quality-gated photo, keeps
+# that risk from ever affecting a photo the existing passes would have
+# handled anyway.
+PROFILE_FALLBACK_CROP_MARGIN_RATIO = 0.6  # fraction of the detected face box added as margin on each side
+
 
 @dataclass(frozen=True)
 class PhotoRejection:
     stage: RejectionStage
     reasons: list[str]
     quality: Optional[QualityReport] = None
+    # Phase 30 fix: the numeric yaw that actually triggered an
+    # "angle_mismatch" rejection used to be computed (see analyze_face_photo's
+    # yaw_degrees local) and embedded ONLY as text inside `reasons` (e.g.
+    # "...(yaw=61.1°)") -- nowhere structured, so every log/metric that
+    # reads a REJECTED photo's yaw (see telegram_bot/handlers.py's
+    # event=profile_rejected line) saw yaw=None regardless of what the
+    # real number was. None for every OTHER rejection stage ("quality",
+    # "face_detection", "excessive_tilt") -- yaw was never computed or
+    # meaningful for those (face_detection means no pose_matrix existed at
+    # all; quality/excessive_tilt reject before/without needing it).
+    yaw_degrees: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -120,12 +154,13 @@ class FacePhotoAnalysis:
     reference_dataset_version: str = REFERENCE_DATASET_VERSION
     # Phase 22: which detection attempt produced this result -- "primary"
     # (unchanged existing behavior, the only value ever seen for "front"),
-    # "profile_fallback_low_confidence", "profile_fallback_upscale", or
-    # "profile_fallback_combined" (see PROFILE_FALLBACK_UPSCALE_FACTOR /
-    # PROFILE_FALLBACK_COMBINED_UPSCALE_FACTOR above). Diagnostic-only: nothing
-    # downstream (scoring, presentation, schema) reads this field -- it
-    # exists so a caller/test can tell WHICH pass a profile photo needed
-    # without re-deriving it, not to change any decision.
+    # "profile_fallback_low_confidence", "profile_fallback_upscale",
+    # "profile_fallback_combined", or (Phase 30) "profile_fallback_face_crop"
+    # (see PROFILE_FALLBACK_UPSCALE_FACTOR / PROFILE_FALLBACK_COMBINED_
+    # UPSCALE_FACTOR / PROFILE_FALLBACK_CROP_MARGIN_RATIO above).
+    # Diagnostic-only: nothing downstream (scoring, presentation, schema)
+    # reads this field -- it exists so a caller/test can tell WHICH pass a
+    # profile photo needed without re-deriving it, not to change any decision.
     detection_pass: str = "primary"
 
 
@@ -144,6 +179,52 @@ def _bucket_for_pose(pose_matrix: Optional[np.ndarray], config: EngineConfig) ->
         yaw_degrees, front_max=config.framing.front_yaw_max_degrees, three_quarter_max=config.framing.three_quarter_yaw_max_degrees,
     )
     return yaw_degrees, bucket
+
+
+# Loaded once at import time, not per-call -- cv2.CascadeClassifier's own
+# constructor reads and parses an XML file from disk, which is wasted work
+# to repeat on every rejected photo. Both cascades ship inside opencv-python
+# itself (cv2.data.haarcascades), so this adds no new file/network
+# dependency beyond what requirements.txt already pins.
+_HAAR_FRONTAL = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+_HAAR_PROFILE = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_profileface.xml")
+
+
+def _largest_face_box(image_bgr: np.ndarray) -> Optional[tuple[int, int, int, int]]:
+    """Phase 30 Pass 5: rough face localization via OpenCV's classical Haar
+    cascades -- used ONLY to find a crop region for MediaPipe to retry on,
+    never as a measurement source itself (no landmarks, no angle, no
+    metric ever reads a Haar box directly). Tries both the frontal and
+    profile cascades (a profile shot's silhouette matches the profile
+    cascade specifically -- see PROFILE_FALLBACK_CROP_MARGIN_RATIO's
+    docstring) and returns the single largest detected box across both,
+    on the theory that the real face is very likely also the most
+    prominent thing either cascade found. Returns None if neither cascade
+    finds anything -- a real, expected outcome, not an error."""
+    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+    boxes = []
+    for cascade in (_HAAR_FRONTAL, _HAAR_PROFILE):
+        detected = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4)
+        boxes.extend(tuple(box) for box in detected)
+    if not boxes:
+        return None
+    return max(boxes, key=lambda box: box[2] * box[3])  # widest*tallest
+
+
+def _crop_with_margin(
+    image_bgr: np.ndarray, box: tuple[int, int, int, int], margin_ratio: float
+) -> tuple[np.ndarray, int, int]:
+    """Crops `box` (x, y, w, h) out of `image_bgr` with `margin_ratio` extra
+    space added on every side (clamped to the image bounds), returning the
+    crop plus the (x0, y0) offset needed to map crop-local coordinates back
+    onto the original image."""
+    x, y, w, h = box
+    margin_x, margin_y = int(w * margin_ratio), int(h * margin_ratio)
+    x0 = max(0, x - margin_x)
+    y0 = max(0, y - margin_y)
+    x1 = min(image_bgr.shape[1], x + w + margin_x)
+    y1 = min(image_bgr.shape[0], y + h + margin_y)
+    return image_bgr[y0:y1, x0:x1], x0, y0
 
 
 def analyze_face_photo(
@@ -183,6 +264,11 @@ def analyze_face_photo(
     detection = extractor.extract(image_rgb)
     detection_pass = "primary"
     yaw_degrees, detected_bucket = _bucket_for_pose(detection.pose_matrix if detection is not None else None, config)
+    # Phase 30: crop-reprojection state, set only when Pass 5 (below) runs
+    # and succeeds -- default is the identity mapping (no crop, whole
+    # original image), reproducing the pre-Phase-30 reprojection exactly
+    # for every other pass/view.
+    crop_offset_x, crop_offset_y, crop_w, crop_h = 0, 0, image_bgr.shape[1], image_bgr.shape[0]
 
     # Phase 22 sec.5-7: profile-only multi-pass fallback. Guarded on
     # expected_view == "profile" so "front" NEVER enters this block --
@@ -221,6 +307,36 @@ def analyze_face_photo(
                 detection, yaw_degrees, detected_bucket = candidate, candidate_yaw, candidate_bucket
                 detection_pass = "profile_fallback_combined"
 
+        # Pass 5 (Phase 30): face-crop retry -- see PROFILE_FALLBACK_CROP_
+        # MARGIN_RATIO's docstring above for the failure mode this targets
+        # (face occupies a small fraction of a large frame; passes 2-4 all
+        # resize the WHOLE frame and never change that fraction). Tried
+        # last, only after passes 1-4 have all failed. Tries BOTH extractors
+        # on the same crop (primary, then low-confidence if available) --
+        # a real measurement on the photo this pass was built for found no
+        # single margin/extractor combination was reliably sufficient alone
+        # (e.g. the primary extractor recovered detection at some margins
+        # but not others, while the low-confidence extractor recovered a
+        # different, only partially-overlapping set), the same "two knobs
+        # together needed" pattern passes 2-4 already establish.
+        if detection is None or detected_bucket != "profile":
+            face_box = _largest_face_box(image_bgr)
+            if face_box is not None:
+                cropped_bgr, x0, y0 = _crop_with_margin(image_bgr, face_box, PROFILE_FALLBACK_CROP_MARGIN_RATIO)
+                cropped_rgb = cv2.cvtColor(cropped_bgr, cv2.COLOR_BGR2RGB)
+                crop_extractors = [extractor]
+                if profile_fallback_extractor is not None:
+                    crop_extractors.append(profile_fallback_extractor)
+                for crop_extractor in crop_extractors:
+                    candidate = crop_extractor.extract(cropped_rgb)
+                    candidate_yaw, candidate_bucket = _bucket_for_pose(candidate.pose_matrix if candidate is not None else None, config)
+                    if candidate is not None and candidate_bucket == "profile":
+                        detection, yaw_degrees, detected_bucket = candidate, candidate_yaw, candidate_bucket
+                        detection_pass = "profile_fallback_face_crop"
+                        crop_offset_x, crop_offset_y = x0, y0
+                        crop_h, crop_w = cropped_bgr.shape[0], cropped_bgr.shape[1]
+                        break
+
     if detection is None:
         # Phase 3.75 finding: passing the quality gate (blur/brightness/
         # exposure checks) does NOT guarantee MediaPipe will detect a face --
@@ -242,18 +358,26 @@ def analyze_face_photo(
 
     # Phase 22: a detection made on an upscaled copy (profile_fallback_upscale
     # or profile_fallback_combined) carries NORMALIZED [0,1] landmarks,
-    # which are resolution-independent --
-    # projecting them onto the ORIGINAL image's pixel size (instead of calling
-    # detection.pixel_coords(), which would use the upscaled copy's own
-    # width/height) keeps every downstream consumer of `image_bgr` +
-    # `landmarks_px` (facial-hair sampling, reference points, metric
-    # evaluation) in the same, original-resolution coordinate space they
-    # have always assumed. For "primary" and "profile_fallback_low_confidence"
-    # this produces numerically identical output to detection.pixel_coords(),
-    # since those passes never resize the image.
+    # which are resolution-independent -- projecting them onto the ORIGINAL
+    # image's pixel size (instead of calling detection.pixel_coords(),
+    # which would use the upscaled copy's own width/height) keeps every
+    # downstream consumer of `image_bgr` + `landmarks_px` (facial-hair
+    # sampling, reference points, metric evaluation) in the same, original-
+    # resolution coordinate space they have always assumed. For "primary"
+    # and "profile_fallback_low_confidence" this produces numerically
+    # identical output to detection.pixel_coords(), since those passes
+    # never resize the image.
+    #
+    # Phase 30: a detection made on a Pass-5 face-crop needs an EXTRA step
+    # a plain upscale doesn't -- the crop moved the coordinate origin too
+    # (crop_offset_x/y), not just the scale, so the normalized landmark
+    # must first be projected onto the CROP's own pixel size, then shifted
+    # by the crop's offset within the original image. When Pass 5 never
+    # ran (crop_offset_x/y == 0 and crop_w/h == the original image's own
+    # size, set above), this reduces to exactly the pre-Phase-30 formula.
     landmarks_px = detection.landmarks.copy()
-    landmarks_px[:, 0] *= image_bgr.shape[1]
-    landmarks_px[:, 1] *= image_bgr.shape[0]
+    landmarks_px[:, 0] = landmarks_px[:, 0] * crop_w + crop_offset_x
+    landmarks_px[:, 1] = landmarks_px[:, 1] * crop_h + crop_offset_y
 
     if detected_bucket is not None and expected_view in ("front", "profile") and detected_bucket != expected_view:
         return FacePhotoResult(
@@ -264,6 +388,7 @@ def analyze_face_photo(
                     f"ожидался ракурс '{expected_view}', обнаружен '{detected_bucket}' (yaw={yaw_degrees:.1f}°)"
                 ],
                 quality=quality,
+                yaw_degrees=yaw_degrees,
             ),
         )
 
