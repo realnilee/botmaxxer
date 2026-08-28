@@ -24,3 +24,14 @@ __pycache__/
 
 # Generated report artifacts from manual smoke tests / scripts/generate_sample_report.py
 output/
+
+# Phase 31 profile-point calibration: real VGGFace2 photos of real people
+# used as local ground-truth material for the annotation tool below. Never
+# commit third-party faces to a public repo (same privacy reasoning as the
+# photo-stripping pass in the pre-launch hardening commit).
+test_photos/profile_dataset/
+
+# Local-only human-annotation tool (server.py + index.html + saved click
+# coordinates) used to build the calibration ground truth above -- a
+# dev-time calibration aid, not something the running bot needs.
+scripts/annotation_tool/

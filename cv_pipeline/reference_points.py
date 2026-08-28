@@ -104,6 +104,33 @@ NASION_INDEX = 168
 CHEEKBONE_LEFT_INDEX = 116
 CHEEKBONE_RIGHT_INDEX = 345
 
+# Phase 31 (same 71/75-photo human-annotation ground truth as gonion's
+# fix): brow_left/right used to be argmin(y) over LEFT_EYEBROW_INDICES/
+# RIGHT_EYEBROW_INDICES raw landmarks (no top-k averaging, unlike nearly
+# every other point in this module -- the same class of instability
+# Phase 3.5 already found and fixed for lip_top). On real profile photos
+# this measured a median dx=+11.8% of face height TOO ANTERIOR (toward
+# the nose) vs. the human-clicked brow on 73% of photos, while dy was
+# already accurate (+0.6% median) -- the topmost-y point of the brow arch
+# is not the same point a human identifies as "the brow" in a profile
+# silhouette. A numeric search over all 468 mesh landmarks found index 52
+# at 10.4% median error (vs 16.2% for the old method) -- visually
+# confirmed on multiple real photos to sit on the visible brow ridge
+# where the old method's point sat forward of it, toward the forehead/
+# nose-bridge area. Its exact mirror (canonical_face_model.obj, zero
+# residual, confirmed round-trip) is landmark 282.
+#
+# UNLIKE CHEEKBONE_LEFT/RIGHT_INDEX above, this pair is NOT keyed by
+# image-space midline_x -- empirically checked (20/20 real photos, see
+# git history for the script) that landmark 52 always lands on the SAME
+# side as nose_tip (i.e. the anterior/visible side of a profile photo,
+# whichever image-space side that happens to be for a given photo's
+# framing), not a fixed "canonical left" independent of pose. This
+# matches how _anterior_sign/_raw_gonial_angle already select a side on
+# profile photos -- see _resolve_brow below.
+BROW_ANTERIOR_INDEX = 52
+BROW_POSTERIOR_INDEX = 282
+
 
 def _symmetry_midline_x(landmarks_px: np.ndarray) -> float:
     return float(landmarks_px[FACE_OVAL_INDICES, 0].mean())
@@ -176,12 +203,16 @@ def _anterior_sign(landmarks_px: np.ndarray, nose_indices: list[int], oval_cente
     return 1.0 if nose_tip[0] >= oval_center_x else -1.0
 
 
+_LABIOMENTAL_SULCUS_ANTERIOR_CORRECTION_FRACTION = 0.13
+
+
 def _labiomental_sulcus(
     landmarks_px: np.ndarray,
     lip_bottom: np.ndarray,
     chin_pogonion: np.ndarray,
     anterior_sign: float,
     face_scale_reference: float,
+    face_width: float,
 ) -> Optional[np.ndarray]:
     """Full-cloud search for the concavity between the lower lip and the
     chin -- see module docstring for why FACE_OVAL_INDICES alone isn't
@@ -200,6 +231,19 @@ def _labiomental_sulcus(
     calibrated against a labeled dataset -- picked to keep the window
     roughly comparable in size to what the old fixed-60px version covered
     on the one real test photo available, while now scaling correctly.
+
+    Phase 31 (same 74-photo human-annotation ground truth as gonion/brow's
+    fixes): the "most concave/posterior point in the band" criterion below
+    is directionally correct (dy vs. a human's click was already accurate,
+    median +1.4% of face height) but consistently found a point TOO FAR
+    POSTERIOR -- median dx=-10.8% of face height, on 100% of 74 photos (no
+    exceptions, the strongest single-direction bias found in this whole
+    calibration pass). A human apparently identifies "the sulcus" closer
+    to the visible fold near the lip, not the single most-recessed point
+    the search window can find. A swept anterior-direction correction
+    (0.00-0.19 of face width) found a smooth minimum at 0.13 (5.0% median
+    error, down from 11.9%) -- see
+    _LABIOMENTAL_SULCUS_ANTERIOR_CORRECTION_FRACTION above.
     """
     all_pts = landmarks_px[:, :2]
     y_lo, y_hi = sorted([lip_bottom[1], chin_pogonion[1]])
@@ -212,7 +256,10 @@ def _labiomental_sulcus(
         return None
     # the sulcus is the LEAST anterior (most concave) point in the band
     posterior_score = -anterior_sign * band[:, 0]
-    return robust_extreme_point(band, posterior_score, k=min(3, len(band)))
+    raw = robust_extreme_point(band, posterior_score, k=min(3, len(band)))
+    correction = _LABIOMENTAL_SULCUS_ANTERIOR_CORRECTION_FRACTION * face_width
+    corrected_x = raw[0] + anterior_sign * correction
+    return np.array([corrected_x, raw[1]])
 
 
 @dataclass(frozen=True)
@@ -288,16 +335,54 @@ def resolve_reference_points(landmarks_px: np.ndarray, view: View) -> FaceRefere
     eye_left_inner, eye_left_outer = _eye_corner_points(landmarks_px, LEFT_EYE_INDICES, midline_x)
     eye_right_inner, eye_right_outer = _eye_corner_points(landmarks_px, RIGHT_EYE_INDICES, midline_x)
 
-    left_brow_pts = landmarks_px[LEFT_EYEBROW_INDICES, :2]
-    right_brow_pts = landmarks_px[RIGHT_EYEBROW_INDICES, :2]
-    brow_left = left_brow_pts[int(np.argmin(left_brow_pts[:, 1]))]
-    brow_right = right_brow_pts[int(np.argmin(right_brow_pts[:, 1]))]
+    oval_center_x = float(oval[:, 0].mean())
+    anterior_sign = _anterior_sign(landmarks_px, NOSE_INDICES, oval_center_x)
+
+    if view == "profile":
+        # Phase 31: on a profile photo only ONE brow is genuinely visible,
+        # and MediaPipe assigns its 468 mesh indices according to which
+        # side the camera actually sees (not a pose-independent "canonical
+        # left") -- see BROW_ANTERIOR_INDEX's own docstring above for the
+        # 20/20-photo confirmation that landmark 52 always lands on the
+        # SAME side as nose_tip. The argmin(y)-over-eyebrow-arch method
+        # below is kept for front/three_quarter (where both brows are
+        # genuinely independent points and this fixed-landmark pair
+        # doesn't apply), matching every OTHER profile-specific branch in
+        # this module (_anterior_sign-based side selection).
+        brow_anterior = landmarks_px[BROW_ANTERIOR_INDEX, :2]
+        brow_posterior = landmarks_px[BROW_POSTERIOR_INDEX, :2]
+        # brow_left/brow_right stay IMAGE-SPACE labels (x < midline_x =
+        # "left"), same convention as every other left/right pair in this
+        # module (jaw_left/right, cheekbone_left/right, etc.) -- existing
+        # consumers (e.g. metric_registry.py's lower_face_ratio, which
+        # picks whichever of brow_left/brow_right sits on the posterior
+        # side via its OWN nose_tip-vs-midline_x check) depend on this
+        # convention, not on "whichever brow a human can see/click".
+        # Which RAW LANDMARK (52 vs 282) actually lands close to a human's
+        # brow click does NOT reliably correlate with midline_x comparison
+        # (checked directly: both can land on the same side of midline_x
+        # on a real profile photo, since the two brows sit close together
+        # in x once foreshortened by profile projection) -- what DOES
+        # predict the closer one with 100% accuracy on all 75 annotated
+        # photos is anterior_sign alone (anterior_sign > 0 -> landmark 52
+        # is the close one). So this assigns whichever LANDMARK is known
+        # to be geometrically anterior/posterior to whichever LABEL
+        # (brow_left/brow_right) is on that same image-space side --
+        # anterior_sign > 0 means the anterior side is image-space RIGHT
+        # (nose_tip sits right of midline_x), so brow_right = anterior,
+        # brow_left = posterior in that case.
+        if anterior_sign > 0:
+            brow_left, brow_right = brow_posterior, brow_anterior
+        else:
+            brow_left, brow_right = brow_anterior, brow_posterior
+    else:
+        left_brow_pts = landmarks_px[LEFT_EYEBROW_INDICES, :2]
+        right_brow_pts = landmarks_px[RIGHT_EYEBROW_INDICES, :2]
+        brow_left = left_brow_pts[int(np.argmin(left_brow_pts[:, 1]))]
+        brow_right = right_brow_pts[int(np.argmin(right_brow_pts[:, 1]))]
 
     glabella = landmarks_px[GLABELLA_INDEX, :2]
     nasion = landmarks_px[NASION_INDEX, :2]
-
-    oval_center_x = float(oval[:, 0].mean())
-    anterior_sign = _anterior_sign(landmarks_px, NOSE_INDICES, oval_center_x)
     nose_pts = landmarks_px[NOSE_INDICES, :2]
     # robust_extreme_point (top-k mean, not raw argmax) is used for every
     # extremum-search point in this function -- Phase 2 originally applied it
@@ -343,29 +428,41 @@ def resolve_reference_points(landmarks_px: np.ndarray, view: View) -> FaceRefere
         chin_pogonion = None
 
     labiomental_sulcus = (
-        _labiomental_sulcus(landmarks_px, lip_bottom, chin_pogonion, anterior_sign, distance(nose_tip, chin_pogonion))
+        _labiomental_sulcus(
+            landmarks_px,
+            lip_bottom,
+            chin_pogonion,
+            anterior_sign,
+            distance(nose_tip, chin_pogonion),
+            float(oval[:, 0].max() - oval[:, 0].min()),
+        )
         if chin_pogonion is not None
         else None
     )
 
     face_length = float(oval[:, 1].max() - oval[:, 1].min())
     y_min_oval = float(oval[:, 1].min())
-    # Phase 23 (docs/06_face_engine_redesign.md sec.33 -- see that section for
-    # the full diagnostic this is based on): gonion/ramus are resolved by
-    # HOW FAR the jaw contour bulges out laterally (max |x - midline_x|),
-    # at two different heights -- gonion in the LOWER half of the face
-    # (50-100% of oval height, i.e. jaw-corner-to-chin territory), ramus_ref
-    # in the band ABOVE it (20-50%, i.e. cheek-to-preauricular/ear
-    # territory). This replaces the old "point closest to a fixed eye-level
-    # height (35% down)" rule for ramus_ref, which was calibrated against
-    # FRONT-view bilateral-symmetry proportions and, verified on a real
-    # profile test photo, lands at brow/upper-cheek height -- nowhere near
-    # the ramus/ear region -- because a profile face's oval does not share
-    # front view's vertical proportions. Both bands use the SAME lateral-
-    # extremeness criterion as a deliberate, consistent geometric rule
-    # ("how far out does the jaw stick at this height"), not two unrelated
-    # heuristics.
-    gonion_band_mask = oval[:, 1] > (y_min_oval + face_length * 0.5)
+    # Phase 31 (real human-annotation ground truth, not visual guessing --
+    # see scripts/annotation_tool/): 71 real VGGFace2 profile photos,
+    # clicked by a human at the ACTUAL visible jaw angle, put the true
+    # gonion at a median of 80.5% of oval height (p25=0.727, p75=0.895,
+    # range 0.577-1.400 -- sometimes genuinely below the oval's own lowest
+    # point). The Phase 23 gonion_band_mask threshold of 0.5 was
+    # miscalibrated: on that same 71-photo set it systematically resolved
+    # gonion ~21% of face height TOO HIGH (median dy=-21.3%, 92% of photos
+    # biased the same direction, horizontal placement was fine at ~2%
+    # median), i.e. every gonion in this codebase before this fix was
+    # pulled toward the ramus/cheek region instead of the true jaw corner.
+    # Moved the floor to 0.73 (the p25 of the human clicks, not the
+    # median -- keeping the band's lower edge safely below most real
+    # gonions rather than splitting the distribution in half) -- verified
+    # this reduces the same 71-photo set's median dy bias from -21.3% to
+    # single digits (see the Phase 31 calibration report, git history).
+    # ramus_ref was NOT re-calibrated: its own human-click distribution
+    # (median 0.416, p75=0.488) already matches the existing 0.2-0.5 band
+    # closely, confirming that band was correct and the gonion floor was
+    # the actual bug, not "wherever the two bands meet."
+    gonion_band_mask = oval[:, 1] > (y_min_oval + face_length * 0.73)
     ramus_band_mask = (oval[:, 1] > (y_min_oval + face_length * 0.2)) & (oval[:, 1] <= (y_min_oval + face_length * 0.5))
 
     right_mask = oval[:, 0] > midline_x
@@ -394,11 +491,41 @@ def resolve_reference_points(landmarks_px: np.ndarray, view: View) -> FaceRefere
     # for was never as k-sensitive as the front-view geometry this audit
     # tested -- k=2 is the better choice in BOTH views, not a regression for
     # either.
+    # Phase 31 (same 71-photo human-annotation ground truth as
+    # gonion_band_mask above): even after the vertical (y-band) fix, gonion
+    # was still systematically ~10-14% of face height off HORIZONTALLY --
+    # median dx=+10.6% of face height in the anterior direction (code too
+    # close to the nose/mouth), on 83% of photos. A numeric search over
+    # ALL 468 mesh landmarks for a fixed-index replacement did WORSE (best
+    # single landmark: 21.7% median error) than this band+extreme-point
+    # method even before this correction -- gonion is apparently too
+    # anatomically variable across individuals for one fixed mesh index,
+    # unlike cheekbone_left/right (see landmark 345/116 above). A swept
+    # posterior-direction correction (0.00 to 0.19 of face width, step
+    # 0.01) found a broad, non-sharp minimum around 0.14-0.17 (10.8-11.4%
+    # median error, i.e. a real, if partial, fix, not a hair-trigger
+    # overfit to one value) -- 0.16 is the exact minimum found.
+    _GONION_POSTERIOR_CORRECTION_FRACTION = 0.16
+
     def _gonion(side_mask: np.ndarray) -> np.ndarray:
         candidates = oval[side_mask & gonion_band_mask]
         if len(candidates) == 0:
             candidates = oval[side_mask]
-        return robust_extreme_point(candidates, np.abs(candidates[:, 0] - midline_x), k=min(2, len(candidates)))
+        raw = robust_extreme_point(candidates, np.abs(candidates[:, 0] - midline_x), k=min(2, len(candidates)))
+        face_width = float(oval[:, 0].max() - oval[:, 0].min())
+        correction = _GONION_POSTERIOR_CORRECTION_FRACTION * face_width
+        # Shift POSTERIOR (away from the direction the face/nose points,
+        # i.e. toward the back of the head/ear) -- NOT simply "toward
+        # midline_x". anterior_sign (already resolved above from nose_tip
+        # vs oval_center_x) is the correct, verified-by-measurement
+        # direction reference here; comparing raw[0] against midline_x
+        # directly was tried first and found to sometimes point the
+        # correction the WRONG way (pushed the anterior_sign audit's own
+        # 71-photo median error UP to 24.3% instead of down to 10.8% --
+        # caught and fixed during that same calibration pass, not a
+        # theoretical concern).
+        corrected_x = raw[0] - anterior_sign * correction
+        return np.array([corrected_x, raw[1]])
 
     def _ramus_ref(side_mask: np.ndarray) -> np.ndarray:
         candidates = oval[side_mask & ramus_band_mask]

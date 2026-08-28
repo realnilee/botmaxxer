@@ -146,6 +146,121 @@ class TestOnRealPhotos:
             gonion = getattr(points, f"gonion_{side}")
             assert not np.array_equal(ramus, gonion), f"ramus_ref_{side} degenerated to gonion_{side}"
 
+    def test_profile_brow_uses_fixed_landmarks_not_the_front_view_method(self, extractor):
+        """Phase 31 (71/75-photo human-annotation ground truth, same as
+        gonion's fix): brow_left/right on PROFILE used to be
+        argmin(y)-over-eyebrow-arch (no top-k averaging, same instability
+        class Phase 3.5 already fixed for lip_top) -- median error 16.2%
+        of face height vs. a human's click, systematically too anterior
+        (toward the nose). Landmark 52/282 (BROW_ANTERIOR_INDEX/
+        BROW_POSTERIOR_INDEX) reduced this to 10.4%. This checks the fixed
+        landmarks are actually being read on profile view, not silently
+        falling back to the old eyebrow-arch method."""
+        lm = self._landmarks(extractor, "profile.jpg")
+        points = resolve_reference_points(lm, view="profile")
+        from cv_pipeline.reference_points import BROW_ANTERIOR_INDEX, BROW_POSTERIOR_INDEX
+
+        expected_anterior = lm[BROW_ANTERIOR_INDEX, :2]
+        expected_posterior = lm[BROW_POSTERIOR_INDEX, :2]
+        actual_points = {tuple(points.brow_left), tuple(points.brow_right)}
+        expected_points = {tuple(expected_anterior), tuple(expected_posterior)}
+        assert actual_points == expected_points, (
+            "profile-view brow_left/brow_right must be exactly landmarks "
+            f"{BROW_ANTERIOR_INDEX}/{BROW_POSTERIOR_INDEX}, not derived from "
+            "LEFT_EYEBROW_INDICES/RIGHT_EYEBROW_INDICES (that's the front-view-only method)"
+        )
+
+    def test_profile_brow_side_assignment_matches_anterior_sign(self, extractor):
+        """The specific side assignment (which of brow_left/brow_right gets
+        the anterior landmark) must track anterior_sign, mirroring nose_tip
+        -- not a fixed image-space convention. Verified 100% accurate
+        against human clicks on all 75 annotated photos (see git history
+        for the calibration script) -- this locks in the direction so a
+        future refactor can't silently flip it back (a real bug caught
+        during this same calibration pass: the first implementation had
+        the assignment backwards)."""
+        from cv_pipeline.reference_points import BROW_ANTERIOR_INDEX
+
+        lm = self._landmarks(extractor, "profile.jpg")
+        points = resolve_reference_points(lm, view="profile")
+        anterior_landmark = lm[BROW_ANTERIOR_INDEX, :2]
+
+        nose_tip_x = float(points.nose_tip[0])
+        midline_x = points.midline_x
+        if nose_tip_x > midline_x:
+            assert np.array_equal(points.brow_right, anterior_landmark)
+        else:
+            assert np.array_equal(points.brow_left, anterior_landmark)
+
+    def test_front_brow_still_uses_the_per_side_eyebrow_arch_method(self, extractor):
+        """FRONT view must be completely unaffected by the profile-only
+        fixed-landmark fix -- both brows are independently visible and
+        meaningful on a front photo (facial_thirds/midface_ratio/fwhr all
+        depend on both simultaneously, view="front" in metric_registry.py),
+        so brow_left/right there must still come from LEFT_EYEBROW_INDICES/
+        RIGHT_EYEBROW_INDICES, not the profile-only BROW_ANTERIOR_INDEX/
+        BROW_POSTERIOR_INDEX pair (which represents "whichever brow the
+        camera can see", a concept that doesn't apply when both are visible)."""
+        from cv_pipeline.reference_points import BROW_ANTERIOR_INDEX, BROW_POSTERIOR_INDEX
+
+        lm = self._landmarks(extractor, "front.jpg")
+        points = resolve_reference_points(lm, view="front")
+        fixed_landmark_points = {tuple(lm[BROW_ANTERIOR_INDEX, :2]), tuple(lm[BROW_POSTERIOR_INDEX, :2])}
+        actual_points = {tuple(points.brow_left), tuple(points.brow_right)}
+        assert actual_points != fixed_landmark_points, (
+            "front-view brow_left/brow_right must come from the per-side "
+            "eyebrow-arch argmin(y) method, not the profile-only fixed landmarks"
+        )
+
+    def test_profile_labiomental_sulcus_correction_is_direction_invariant(self, extractor):
+        """Phase 31 (same 74-photo human-annotation ground truth as gonion/
+        brow): the raw 'most concave point in the lip-to-chin band' search
+        found a point that was correct in y (median dy=+1.4% of face
+        height) but consistently too far POSTERIOR in x -- median dx=-10.8%
+        of face height on ALL 74 photos, no exceptions. A fixed anterior
+        correction of 0.13*face_width (see
+        _LABIOMENTAL_SULCUS_ANTERIOR_CORRECTION_FRACTION) cut the median
+        error to 5.0%.
+
+        Like test_profile_reference_points_are_direction_invariant above,
+        this guards against the correction silently assuming 'anterior =
+        increasing x': mirroring the photo left-to-right must flip which
+        way (in x) the correction shifts the point relative to the
+        uncorrected search result."""
+        import cv_pipeline.reference_points as rp
+
+        lm = self._landmarks(extractor, "profile.jpg")
+        mirrored = lm.copy()
+        axis_x = float(lm[:, 0].mean())
+        mirrored[:, 0] = 2 * axis_x - lm[:, 0]
+
+        def corrected_and_raw(landmarks):
+            points = resolve_reference_points(landmarks, view="profile")
+            assert points.labiomental_sulcus is not None
+            corrected = points.labiomental_sulcus
+            nose_tip_x = float(points.nose_tip[0])
+            anterior_sign = 1.0 if nose_tip_x > points.midline_x else -1.0
+
+            original_fraction = rp._LABIOMENTAL_SULCUS_ANTERIOR_CORRECTION_FRACTION
+            rp._LABIOMENTAL_SULCUS_ANTERIOR_CORRECTION_FRACTION = 0.0
+            try:
+                raw_points = resolve_reference_points(landmarks, view="profile")
+            finally:
+                rp._LABIOMENTAL_SULCUS_ANTERIOR_CORRECTION_FRACTION = original_fraction
+            return corrected, raw_points.labiomental_sulcus, anterior_sign
+
+        orig_corrected, orig_raw, orig_anterior_sign = corrected_and_raw(lm)
+        flip_corrected, flip_raw, flip_anterior_sign = corrected_and_raw(mirrored)
+
+        assert orig_anterior_sign == -flip_anterior_sign
+
+        # the correction must shift the point TOWARD the anterior side
+        # relative to the raw (uncorrected) search result, in both photos
+        orig_shift = orig_anterior_sign * (orig_corrected[0] - orig_raw[0])
+        flip_shift = flip_anterior_sign * (flip_corrected[0] - flip_raw[0])
+        assert orig_shift > 0
+        assert flip_shift > 0
+
     def test_gonial_angle_geometry_is_stable_under_small_roll(self, extractor):
         """Same pattern as test_lip_and_nose_points_do_not_jump_under_small_roll
         above, applied to gonion/ramus_ref.
@@ -228,16 +343,35 @@ class TestOnRealPhotos:
         the CURRENT k=2 stays close to the true single-point extremum
         (k=1) on this project's own front.jpg -- a future k change that
         reintroduces a large center-pull would fail this, without needing
-        a second dataset to catch the regression."""
+        a second dataset to catch the regression.
+
+        Phase 31 note: _gonion now also applies a DELIBERATE, calibrated
+        posterior-direction correction (_GONION_POSTERIOR_CORRECTION_FRACTION,
+        0.16x face width -- see reference_points.py's Phase 31 comment) on
+        top of the raw k=2 extremum, found from 71 real human-annotated
+        PROFILE photos. gonial_angle (the only metric that reads gonion_
+        left/right at all) is view="profile"-only (see metric_registry.py)
+        -- front-view gonion is otherwise unused by any scored metric, so
+        this correction has zero product effect on front-view results, but
+        it DOES mean this test's "close to k=1" check must account for the
+        known, intentional offset rather than treating it as a bug -- the
+        correction is subtracted back out before comparing to the k=1
+        extremum, so this test still catches a REAL k-related regression.
+        """
         from cv_pipeline.geometry import robust_extreme_point
         from cv_pipeline.landmarks import FACE_OVAL_INDICES
+        from cv_pipeline.reference_points import _anterior_sign
+        from cv_pipeline.landmarks import NOSE_INDICES
 
         lm = self._landmarks(extractor, "front.jpg")
         oval = lm[FACE_OVAL_INDICES, :2]
         midline_x = float(oval[:, 0].mean())
         face_length = float(oval[:, 1].max() - oval[:, 1].min())
         y_min = float(oval[:, 1].min())
-        gonion_band_mask = oval[:, 1] > (y_min + face_length * 0.5)
+        # Phase 31: threshold moved from 0.5 to 0.73 -- see
+        # reference_points.py's gonion_band_mask comment for the 71-photo
+        # calibration this is based on.
+        gonion_band_mask = oval[:, 1] > (y_min + face_length * 0.73)
 
         # Normalized by face width, not raw pixels: this project's own
         # front.jpg is much higher-resolution (1919x2560) than the 512px
@@ -245,12 +379,21 @@ class TestOnRealPhotos:
         # offsets aren't directly comparable across the two -- a
         # scale-invariant ratio is the honest comparison.
         face_width = float(oval[:, 0].max() - oval[:, 0].min())
+        oval_center_x = float(oval[:, 0].mean())
+        anterior_sign = _anterior_sign(lm, NOSE_INDICES, oval_center_x)
+        posterior_correction = 0.16 * face_width  # matches _GONION_POSTERIOR_CORRECTION_FRACTION
+
         points = resolve_reference_points(lm, view="front")
         for side, gonion_point in (("left", points.gonion_left), ("right", points.gonion_right)):
             side_mask = oval[:, 0] < midline_x if side == "left" else oval[:, 0] > midline_x
             candidates = oval[side_mask & gonion_band_mask]
             true_extremum = robust_extreme_point(candidates, np.abs(candidates[:, 0] - midline_x), k=1)
-            offset_ratio = float(np.linalg.norm(gonion_point - true_extremum)) / face_width
+            # undo the known, intentional Phase 31 correction before
+            # comparing to the raw k=1 extremum -- this test is about k's
+            # behavior, not about re-litigating the calibrated offset.
+            uncorrected_point = gonion_point.copy()
+            uncorrected_point[0] += anterior_sign * posterior_correction
+            offset_ratio = float(np.linalg.norm(uncorrected_point - true_extremum)) / face_width
             # 0.06x face width: generous relative to k=2's typical offset
             # (~0.03x face width, from the ~16px/~550px-wide-face FFHQ
             # audit) -- catches a reversion toward k=8-style behavior

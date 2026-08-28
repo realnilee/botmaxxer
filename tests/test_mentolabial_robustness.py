@@ -68,20 +68,33 @@ class TestMentolabialRobustness:
         has_beard, _ratio = facial_hair_likely(image_bgr, detection.pixel_coords())
         assert has_beard is True, "test_photos/profile.jpg is expected to be the bearded case -- no clean-shaven profile photo is available in this repo"
 
-    def test_baseline_angle_is_outside_the_plausible_research_range(self, landmarks):
-        """After the Phase 3.5 lip_bottom/chin_pogonion stability fix, the
-        resolved labiomental_sulcus point visually improved (no longer sits
-        on the jaw/neck contour) -- but the resulting angle (~87 deg on the
-        real bearded test photo) is still well outside even the 'acceptable'
-        98-162 deg range from Naini et al. 2017, let alone the 107-118 deg
-        ideal band. This is the CURRENT reason mentolabial_angle stays
-        experimental/unscored: not a mislocated point anymore, but a
-        still-implausible result -- see the scale-variance test below for
-        the mechanism."""
+    def test_baseline_angle_is_now_inside_the_plausible_research_range(self, landmarks):
+        """Phase 31 (74-photo human-annotation ground truth, see
+        reference_points.py's _labiomental_sulcus docstring): the sulcus
+        search was found to be systematically ~11% of face height too far
+        POSTERIOR on 100% of 74 real profile photos, which is what pushed
+        this bearded test photo's angle to ~87 deg -- well outside even the
+        'acceptable' 98-162 deg range from Naini et al. 2017. The
+        0.13*face_width anterior correction that fixed the point-position
+        error also moved this angle to ~152 deg, inside that range.
+
+        This isn't a coincidence specific to this one photo: re-run across
+        all 74 annotated photos, the OLD (uncorrected) code's
+        mentolabial_angle had median 79.9 deg with only 24/77 readings
+        inside the acceptable range, while the human-clicked ground-truth
+        sulcus point produces a median of 146.7 deg with 45/74 inside range
+        -- the NEW (corrected) code now reads median 138.9 deg, 55/74
+        inside range, much closer to the human distribution than the old
+        code was. mentolabial_angle remains `experimental=True` in
+        metric_registry.py (per-photo code-vs-human agreement is still
+        loose, median angle diff ~23 deg) -- this test only documents that
+        the specific 'baseline reads implausibly low' failure mode this
+        suite was built to catch is gone, not that the metric is ready to
+        be scored."""
         landmarks_px, _w = landmarks
         angle = _mentolabial_angle(landmarks_px)
         assert angle is not None
-        assert not (98.0 <= angle <= 162.0), f"expected the known-unstable case to still read outside the plausible range, got {angle:.1f} -- if this now fails, the metric may be ready for re-evaluation"
+        assert 98.0 <= angle <= 162.0, f"expected the Phase 31-corrected angle to fall inside the plausible range, got {angle:.1f}"
 
     def test_sulcus_search_window_is_now_scale_invariant(self, landmarks):
         """Phase 3.75 Part 4 fix: `_labiomental_sulcus`'s bounding-box search
