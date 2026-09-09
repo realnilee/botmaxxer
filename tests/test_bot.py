@@ -30,9 +30,12 @@ def test_bot_commands_cover_the_documented_minimum_set():
     stays OUT of this menu (same "working but not advertised" treatment as
     /skip already gets, see Phase 19 sec.1's own "don't list commands the
     bot doesn't do" -- inverted here to "don't put a destructive one-tap
-    command in the main menu")."""
+    command in the main menu"). Monetization added /shop -- see
+    _send_shop_screen in handlers.py, deliberately reachable without a
+    prior analysis (Telegram's payment-provider verification form needs a
+    screenshot of exactly this screen)."""
     names = {c.command for c in bot_module._BOT_COMMANDS}
-    assert names == {"start", "history", "compare", "help", "privacy", "restart", "cancel"}
+    assert names == {"start", "history", "compare", "help", "privacy", "restart", "cancel", "shop"}
 
 
 def test_register_commands_calls_set_my_commands_with_the_full_list():

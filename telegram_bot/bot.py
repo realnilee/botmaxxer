@@ -21,6 +21,7 @@ from cv_pipeline.landmarks import FaceLandmarkExtractor
 from telegram_bot.config import DATABASE_PATH, require_token
 from telegram_bot.handlers import router
 from telegram_bot.history import init_db
+from telegram_bot.pending_purchase import PendingPurchaseStore
 from telegram_bot.ratelimit import RateLimiter
 from telegram_bot.session import SessionManager
 
@@ -39,6 +40,7 @@ _BOT_COMMANDS = [
     BotCommand(command="privacy", description="🔒 Конфиденциальность"),
     BotCommand(command="restart", description="🔄 Начать заново"),
     BotCommand(command="cancel", description="❌ Отменить"),
+    BotCommand(command="shop", description="💳 Магазин"),
 ]
 
 
@@ -116,6 +118,7 @@ async def main() -> None:
         dispatcher["extractor_lock"] = asyncio.Lock()
         dispatcher["sessions"] = SessionManager()
         dispatcher["db_path"] = DATABASE_PATH
+        dispatcher["pending_purchases"] = PendingPurchaseStore()
         # Pre-launch hardening: general message limiter (20 messages / 10s
         # per user -- generous enough for normal use, e.g. mashing through
         # history pagination, but stops a deliberate flood) and a much

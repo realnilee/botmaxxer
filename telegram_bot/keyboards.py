@@ -21,6 +21,17 @@ MENU_NEW_ANALYSIS_TEXT = "📸 Новая оценка"
 MENU_HISTORY_TEXT = "📚 Мои оценки"
 MENU_COMPARE_TEXT = "📊 Сравнить"
 MENU_HELP_TEXT = "❓ Помощь"
+MENU_SHOP_TEXT = "💳 Магазин"
+
+# Monetization: single paid product for now (the full HTML report -- see
+# CB_BUY_FULL_REPORT below and handlers.py's /shop screen). A plain int
+# constant, not yet wired to a real payment provider (see
+# handlers.py::cb_buy_full_report's docstring) -- reused verbatim for the
+# free-preview upsell text, the /shop screen, and eventually send_invoice's
+# amount once a ЮKassa provider token is issued.
+PRICE_FULL_REPORT_RUB = 150
+
+CB_BUY_FULL_REPORT = "buy:full_report"
 
 CB_CONSENT_AGREE = "consent:agree"
 
@@ -115,6 +126,7 @@ def main_menu_keyboard() -> ReplyKeyboardMarkup:
         keyboard=[
             [KeyboardButton(text=MENU_NEW_ANALYSIS_TEXT), KeyboardButton(text=MENU_HISTORY_TEXT)],
             [KeyboardButton(text=MENU_COMPARE_TEXT), KeyboardButton(text=MENU_HELP_TEXT)],
+            [KeyboardButton(text=MENU_SHOP_TEXT)],
         ],
         resize_keyboard=True,
     )
@@ -198,6 +210,28 @@ def history_entry_keyboard() -> InlineKeyboardMarkup:
     into /history without cluttering the main analysis flow."""
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📚 Мои оценки", callback_data=CB_HISTORY_OPEN)],
+    ])
+
+
+def free_preview_keyboard() -> InlineKeyboardMarkup:
+    """Shown directly under the free text-only preview (score + tier + top
+    strengths, see handlers.py::_format_free_preview) -- the single upsell
+    to the paid full HTML report. Same CB_BUY_FULL_REPORT callback as
+    shop_keyboard() below; cb_buy_full_report doesn't need to know which
+    screen the tap came from."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"💳 Купить полный разбор — {PRICE_FULL_REPORT_RUB}₽", callback_data=CB_BUY_FULL_REPORT)],
+    ])
+
+
+def shop_keyboard() -> InlineKeyboardMarkup:
+    """The /shop screen's own buy button -- reachable without ever running
+    an analysis (see handlers.py::_send_shop_screen), which is the whole
+    point: Telegram's payment-provider verification form requires
+    screenshots of a product+price+buy-button screen that doesn't depend on
+    first completing a flow."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"💳 Купить — {PRICE_FULL_REPORT_RUB}₽", callback_data=CB_BUY_FULL_REPORT)],
     ])
 
 

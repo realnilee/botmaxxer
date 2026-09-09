@@ -51,6 +51,13 @@ def extractor_lock() -> asyncio.Lock:
     return asyncio.Lock()
 
 
+@pytest.fixture
+def pending_purchases():
+    from telegram_bot.pending_purchase import PendingPurchaseStore
+
+    return PendingPurchaseStore()
+
+
 def _result_with_images() -> "services.AnalysisResult":
     front = EmbeddedImage(data_uri="data:image/jpeg;base64,FRONTPAYLOADXYZ", width=100, height=200)
     profile = EmbeddedImage(data_uri="data:image/jpeg;base64,PROFILEPAYLOADXYZ", width=100, height=200)
@@ -207,12 +214,12 @@ def test_delete_my_data_cancel_leaves_everything_untouched(sessions, db_path):
 # ---------------------------------------------------------------------------
 
 
-def test_fresh_user_cannot_submit_a_photo_before_consent(sessions, extractor_lock, db_path, monkeypatch):
+def test_fresh_user_cannot_submit_a_photo_before_consent(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     run_analysis_mock = AsyncMock()
     monkeypatch.setattr(handlers, "run_analysis", run_analysis_mock)
 
     message = _make_message(40, photo_bytes=_valid_sized_jpeg_bytes())
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     run_analysis_mock.assert_not_awaited()
     assert message.answer.call_args[0][0] == handlers.CONSENT_TEXT

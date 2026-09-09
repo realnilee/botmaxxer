@@ -16,10 +16,11 @@ import pytest
 import telegram_bot.handlers as handlers
 import telegram_bot.history as history
 import telegram_bot.services as services
+from telegram_bot.pending_purchase import PendingPurchaseStore
 from telegram_bot.session import SessionManager
 from telegram_bot.states import UserState
 from tests.test_analysis_schema import _synthetic_full_result
-from tests.test_telegram_bot import _make_callback, _make_message, _valid_sized_jpeg_bytes
+from tests.test_telegram_bot import _last_edit_text, _make_callback, _make_message, _valid_sized_jpeg_bytes
 
 
 def _accepted_result():
@@ -50,18 +51,24 @@ def db_path(tmp_path) -> Path:
     return path
 
 
+@pytest.fixture
+def pending_purchases() -> PendingPurchaseStore:
+    return PendingPurchaseStore()
+
+
 def _save(db_path: Path, user_id: int, result=None) -> int:
     return asyncio.run(services.save_analysis_to_history(db_path, user_id, result if result is not None else _synthetic_full_result()))
 
 
 # ---------------------------------------------------------------------------
-# Phase 20 sec.5/18: HTML is the ONLY document sent -- recommendations are
-# rendered INSIDE it (cv_pipeline/html_report.py::_render_recommendations);
-# the short in-chat text (_send_recommendations_summary) is a quick glance
-# only, never a second recommendations PDF.
+# Monetization: the free preview (score + tier + top strengths, text only,
+# see _format_free_preview) is now what a fresh analysis sends -- the full
+# HTML report (with recommendations rendered inside it, see
+# cv_pipeline/html_report.py::_render_recommendations) is the paid product,
+# sent only once payment is confirmed (see cb_buy_full_report), not here.
 # ---------------------------------------------------------------------------
 
-def test_fresh_analysis_sends_recommendations_summary_and_html(sessions, extractor_lock, db_path, monkeypatch):
+def test_fresh_analysis_sends_free_preview_with_buy_button_and_no_html_yet(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     fake_result = _accepted_result()
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=fake_result))
     monkeypatch.setattr(handlers, "render_html", AsyncMock(side_effect=lambda result, path: path))
@@ -72,24 +79,37 @@ def test_fresh_analysis_sends_recommendations_summary_and_html(sessions, extract
     session.front_image = front_arr
     message = _make_message(30, photo_bytes=_valid_sized_jpeg_bytes())
 
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(
+        message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases,
+    ))
 
-    # message.answer was called multiple times: progress, recommendations
-    # summary text, history offer -- find the recommendations summary among them
+    # message.answer was called multiple times: progress, free preview text,
+    # history offer -- find the free preview among them
     answer_texts = [call.args[0] for call in message.answer.call_args_list]
-    summary_texts = [t for t in answer_texts if t.startswith(handlers.RECOMMENDATIONS_HEADER)]
-    assert len(summary_texts) == 1
-    summary = summary_texts[0]
-    assert "Оценка:" in summary
-    assert "PSL:" in summary
-    assert "Score:" not in summary
+    preview_texts = [t for t in answer_texts if t.startswith(handlers.FREE_PREVIEW_HEADER)]
+    assert len(preview_texts) == 1
+    preview = preview_texts[0]
+    assert "Оценка:" in preview
+    assert "PSL:" in preview
+    assert "Score:" not in preview
 
-    # exactly one document: the HTML report (no PDF, no recommendations PDF)
-    assert message.answer_document.await_count == 1
-    assert message.answer_document.call_args_list[0].kwargs.get("caption") == handlers.HTML_REPORT_CAPTION
+    # the free preview came with the Buy button
+    preview_calls = [call for call in message.answer.call_args_list if call.args and call.args[0] == preview]
+    assert preview_calls[0].kwargs.get("reply_markup") is not None
+
+    # no document sent for free -- the HTML report is the paid product now
+    assert message.answer_document.await_count == 0
+
+    # the result is held for a short-TTL purchase, not lost
+    assert pending_purchases.pop_if_valid(30) is fake_result
 
 
-def test_recommendations_failure_does_not_break_html_report_delivery(sessions, extractor_lock, db_path, monkeypatch):
+def test_free_preview_failure_is_reported_not_swallowed(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
+    """Unlike the old HTML-is-the-critical-path behavior, building the free
+    preview (score/tier/recommendations.strengths) IS now the critical
+    path -- a failure here must surface to the user (REPORT_ERROR_TEXT),
+    not be swallowed the way the old best-effort recommendations summary
+    was."""
     fake_result = _accepted_result()
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=fake_result))
     monkeypatch.setattr(handlers, "render_html", AsyncMock(side_effect=lambda result, path: path))
@@ -101,13 +121,14 @@ def test_recommendations_failure_does_not_break_html_report_delivery(sessions, e
     session.front_image = front_arr
     message = _make_message(31, photo_bytes=_valid_sized_jpeg_bytes())
 
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(
+        message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases,
+    ))
 
-    # the HTML report is still sent (it's the critical path) even though
-    # the best-effort in-chat recommendations summary blew up
-    assert message.answer_document.await_count == 1
-    assert message.answer_document.call_args_list[0].kwargs.get("caption") == handlers.HTML_REPORT_CAPTION
-    assert sessions.get(31) is None  # flow still completed normally
+    assert message.answer_document.await_count == 0
+    progress = message.answer.return_value
+    assert _last_edit_text(progress) == handlers.REPORT_ERROR_TEXT
+    assert pending_purchases.pop_if_valid(31) is None  # never reached the put() call
 
 
 # ---------------------------------------------------------------------------

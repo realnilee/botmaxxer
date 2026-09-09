@@ -196,6 +196,13 @@ def db_path(tmp_path) -> Path:
     return path
 
 
+@pytest.fixture
+def pending_purchases():
+    from telegram_bot.pending_purchase import PendingPurchaseStore
+
+    return PendingPurchaseStore()
+
+
 # ---------------------------------------------------------------------------
 # Sex prompt -- replaces the removed Phase 27 geometric auto-classifier
 # (cv_pipeline/sex_classification.py) with a direct question asked once per
@@ -332,38 +339,38 @@ def test_stale_sex_button_tap_does_not_rewrite_an_in_progress_session(sessions):
     callback.message.answer.assert_not_awaited()
 
 
-def test_photo_sent_before_consent_answered_asks_for_consent(sessions, extractor_lock, db_path, monkeypatch):
+def test_photo_sent_before_consent_answered_asks_for_consent(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     run_analysis_mock = AsyncMock()
     monkeypatch.setattr(handlers, "run_analysis", run_analysis_mock)
     message = _make_message(2050, photo_bytes=_valid_sized_jpeg_bytes())
 
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     run_analysis_mock.assert_not_awaited()
     assert message.answer.call_args[0][0] == handlers.CONSENT_TEXT
     assert sessions.get(2050).state == UserState.WAITING_FOR_CONSENT
 
 
-def test_photo_sent_before_sex_answered_asks_for_sex_instead_of_processing(sessions, extractor_lock, db_path, monkeypatch):
+def test_photo_sent_before_sex_answered_asks_for_sex_instead_of_processing(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     run_analysis_mock = AsyncMock()
     monkeypatch.setattr(handlers, "run_analysis", run_analysis_mock)
     sessions.get_or_create(205).state = UserState.WAITING_FOR_SEX
     message = _make_message(205, photo_bytes=_valid_sized_jpeg_bytes())
 
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     run_analysis_mock.assert_not_awaited()
     assert message.answer.call_args[0][0] == handlers.SEX_PROMPT_TEXT
     assert sessions.get(205).state == UserState.WAITING_FOR_SEX
 
 
-def test_document_sent_before_sex_answered_asks_for_sex_instead_of_processing(sessions, extractor_lock, db_path, monkeypatch):
+def test_document_sent_before_sex_answered_asks_for_sex_instead_of_processing(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     run_analysis_mock = AsyncMock()
     monkeypatch.setattr(handlers, "run_analysis", run_analysis_mock)
     sessions.get_or_create(206).state = UserState.WAITING_FOR_SEX
     message = _make_document_message(206, document_bytes=_valid_sized_jpeg_bytes())
 
-    asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     run_analysis_mock.assert_not_awaited()
     assert message.answer.call_args[0][0] == handlers.SEX_PROMPT_TEXT
@@ -394,7 +401,7 @@ def test_resume_prompt_for_waiting_for_sex_shows_sex_keyboard(sessions):
     assert kwargs.get("reply_markup") is not None
 
 
-def test_sex_selected_is_forwarded_into_run_analysis(sessions, extractor_lock, db_path, monkeypatch):
+def test_sex_selected_is_forwarded_into_run_analysis(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     """End-to-end wiring check (mocked run_analysis): whatever sex the user
     picked earlier in THIS session must reach run_analysis unchanged when
     the front photo is finally processed."""
@@ -406,7 +413,7 @@ def test_sex_selected_is_forwarded_into_run_analysis(sessions, extractor_lock, d
     asyncio.run(handlers.cb_sex_female(sex_callback, sessions))
 
     message = _make_message(208, photo_bytes=_valid_sized_jpeg_bytes())
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     run_analysis_mock.assert_awaited_once()
     assert run_analysis_mock.call_args.kwargs.get("sex") == "female"
@@ -616,7 +623,7 @@ def test_callback_add_profile_sends_hint_without_changing_state(sessions):
     assert sessions.get(8).front_image is not None
 
 
-def test_callback_continue_front_only_triggers_finalize(sessions, extractor_lock, db_path, monkeypatch):
+def test_callback_continue_front_only_triggers_finalize(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     front_arr = np.zeros((5, 5, 3), dtype=np.uint8)
     session = sessions.get_or_create(9)
     session.state = UserState.WAITING_FOR_PROFILE
@@ -627,7 +634,7 @@ def test_callback_continue_front_only_triggers_finalize(sessions, extractor_lock
     monkeypatch.setattr(handlers, "_send_report", AsyncMock())
 
     callback = _make_callback(9, CB_CONTINUE_FRONT_ONLY)
-    asyncio.run(handlers.cb_continue_front_only(callback, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.cb_continue_front_only(callback, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     run_analysis_mock.assert_awaited_once()
     args, kwargs = run_analysis_mock.call_args
@@ -640,12 +647,12 @@ def test_callback_continue_front_only_triggers_finalize(sessions, extractor_lock
 # Front photo accepted / rejected
 # ---------------------------------------------------------------------------
 
-def test_front_photo_accepted_moves_to_waiting_for_profile(sessions, extractor_lock, db_path, monkeypatch):
+def test_front_photo_accepted_moves_to_waiting_for_profile(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=_fake_result(front_ok=True)))
     sessions.get_or_create(10).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     message = _make_message(10, photo_bytes=_valid_sized_jpeg_bytes())
 
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     session = sessions.get(10)
     assert session.state == UserState.WAITING_FOR_PROFILE
@@ -655,12 +662,12 @@ def test_front_photo_accepted_moves_to_waiting_for_profile(sessions, extractor_l
     assert "профиль" in final_text.lower()
 
 
-def test_front_rejected_shows_readable_reason_and_stays_waiting(sessions, extractor_lock, db_path, monkeypatch):
+def test_front_rejected_shows_readable_reason_and_stays_waiting(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=_fake_result(front_ok=False)))
     sessions.get_or_create(11).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     message = _make_message(11, photo_bytes=_valid_sized_jpeg_bytes())
 
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     session = sessions.get(11)
     assert session.state == UserState.WAITING_FOR_FRONT
@@ -672,7 +679,7 @@ def test_front_rejected_shows_readable_reason_and_stays_waiting(sessions, extrac
     assert progress.edit_text.call_args[1].get("reply_markup") is not None
 
 
-def test_front_rejected_via_real_quality_gate_no_mediapipe_needed(db_path):
+def test_front_rejected_via_real_quality_gate_no_mediapipe_needed(db_path, pending_purchases):
     """End-to-end (no monkeypatch) through the REAL cv_pipeline.analyze.analyze_face
     for a guaranteed quality-gate rejection, proving the Telegram layer
     reads real rejection data, not a mock."""
@@ -681,7 +688,9 @@ def test_front_rejected_via_real_quality_gate_no_mediapipe_needed(db_path):
     lock = asyncio.Lock()
     message = _make_message(30, photo_bytes=_tiny_black_jpeg_bytes())
 
-    asyncio.run(handlers.handle_photo(message, sessions_local, extractor=_RejectingStubExtractor(), extractor_lock=lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(
+        message, sessions_local, extractor=_RejectingStubExtractor(), extractor_lock=lock, db_path=db_path, pending_purchases=pending_purchases,
+    ))
 
     progress = message.answer.return_value
     text = _last_edit_text(progress)
@@ -693,7 +702,7 @@ def test_front_rejected_via_real_quality_gate_no_mediapipe_needed(db_path):
 # Profile rejected / duplicate-front detection (angle_mismatch)
 # ---------------------------------------------------------------------------
 
-def test_profile_rejected_at_face_detection_shows_the_specific_retry_hint(sessions, extractor_lock, db_path, monkeypatch):
+def test_profile_rejected_at_face_detection_shows_the_specific_retry_hint(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     """Phase 19 sec.14: profile face_detection rejection specifically gets
     the actionable retry text (mentions 📎 original-file fallback), not the
     generic format_rejection_message output -- see handlers._rejection_text
@@ -706,7 +715,7 @@ def test_profile_rejected_at_face_detection_shows_the_specific_retry_hint(sessio
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=_fake_result(front_ok=True, profile_ok=False, profile_stage="face_detection")))
     message = _make_message(12, photo_bytes=_valid_sized_jpeg_bytes())
 
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     progress = message.answer.return_value
     text = _last_edit_text(progress)
@@ -716,7 +725,7 @@ def test_profile_rejected_at_face_detection_shows_the_specific_retry_hint(sessio
     assert sessions.get(12).front_image is not None  # not discarded, user can retry or continue front-only
 
 
-def test_profile_rejected_at_other_stage_shows_the_generic_message(sessions, extractor_lock, db_path, monkeypatch):
+def test_profile_rejected_at_other_stage_shows_the_generic_message(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     """A profile rejection at a stage OTHER than face_detection (e.g.
     excessive_tilt) must keep using the existing generic
     format_rejection_message -- the Phase 19 specialization is scoped to
@@ -729,7 +738,7 @@ def test_profile_rejected_at_other_stage_shows_the_generic_message(sessions, ext
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=_fake_result(front_ok=True, profile_ok=False, profile_stage="excessive_tilt")))
     message = _make_message(50, photo_bytes=_valid_sized_jpeg_bytes())
 
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     progress = message.answer.return_value
     text = _last_edit_text(progress)
@@ -738,7 +747,7 @@ def test_profile_rejected_at_other_stage_shows_the_generic_message(sessions, ext
     assert sessions.get(50).state == UserState.WAITING_FOR_PROFILE
 
 
-def test_duplicate_front_photo_while_waiting_for_profile_shows_friendly_options(sessions, extractor_lock, db_path, monkeypatch):
+def test_duplicate_front_photo_while_waiting_for_profile_shows_friendly_options(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     """A second front-angled photo while WAITING_FOR_PROFILE naturally
     rejects at the angle_mismatch stage (existing pipeline classification,
     not a new heuristic) -- Telegram shows the friendlier duplicate-front
@@ -751,7 +760,7 @@ def test_duplicate_front_photo_while_waiting_for_profile_shows_friendly_options(
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=_fake_result(front_ok=True, profile_ok=False, profile_stage="angle_mismatch")))
     message = _make_message(13, photo_bytes=_valid_sized_jpeg_bytes())
 
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     progress = message.answer.return_value
     text = _last_edit_text(progress)
@@ -786,7 +795,7 @@ def test_analyze_face_called_once_with_both_images(monkeypatch, extractor_lock):
 # profile rejection that went through the fallback machinery.
 # ---------------------------------------------------------------------------
 
-def test_handle_photo_forwards_profile_fallback_extractor_to_run_analysis(sessions, extractor_lock, db_path, monkeypatch):
+def test_handle_photo_forwards_profile_fallback_extractor_to_run_analysis(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     """The bot.py-injected second extractor must reach run_analysis for a
     profile upload via the `photo` path -- see telegram_bot/bot.py's
     dispatcher["profile_fallback_extractor"] wiring."""
@@ -803,7 +812,7 @@ def test_handle_photo_forwards_profile_fallback_extractor_to_run_analysis(sessio
     message = _make_message(70, photo_bytes=_valid_sized_jpeg_bytes())
     asyncio.run(
         handlers.handle_photo(
-            message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path,
+            message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases,
             profile_fallback_extractor=fallback_extractor,
         )
     )
@@ -812,7 +821,7 @@ def test_handle_photo_forwards_profile_fallback_extractor_to_run_analysis(sessio
     assert run_analysis_mock.call_args.kwargs.get("profile_fallback_extractor") is fallback_extractor
 
 
-def test_handle_document_forwards_profile_fallback_extractor_to_run_analysis(sessions, extractor_lock, db_path, monkeypatch):
+def test_handle_document_forwards_profile_fallback_extractor_to_run_analysis(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     """Same DI threading, for the 📎 document upload path."""
     front_arr = np.zeros((10, 10, 3), dtype=np.uint8)
     session = sessions.get_or_create(71)
@@ -827,7 +836,7 @@ def test_handle_document_forwards_profile_fallback_extractor_to_run_analysis(ses
     message = _make_document_message(71, document_bytes=_valid_sized_jpeg_bytes())
     asyncio.run(
         handlers.handle_document(
-            message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path,
+            message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases,
             profile_fallback_extractor=fallback_extractor,
         )
     )
@@ -836,7 +845,7 @@ def test_handle_document_forwards_profile_fallback_extractor_to_run_analysis(ses
     assert run_analysis_mock.call_args.kwargs.get("profile_fallback_extractor") is fallback_extractor
 
 
-def test_handle_photo_profile_fallback_extractor_optional_defaults_to_none(sessions, extractor_lock, db_path, monkeypatch):
+def test_handle_photo_profile_fallback_extractor_optional_defaults_to_none(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     """Backward-compat contract: a caller that doesn't know about the
     Phase 22 parameter (e.g. every pre-Phase-22 test/call site) must still
     work -- run_analysis just receives None, disabling only the
@@ -851,13 +860,13 @@ def test_handle_photo_profile_fallback_extractor_optional_defaults_to_none(sessi
     monkeypatch.setattr(handlers, "_send_html_report", AsyncMock())
 
     message = _make_message(72, photo_bytes=_valid_sized_jpeg_bytes())
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     run_analysis_mock.assert_awaited_once()
     assert run_analysis_mock.call_args.kwargs.get("profile_fallback_extractor") is None
 
 
-def test_profile_rejection_with_fallback_extractor_wired_does_not_corrupt_session(sessions, extractor_lock, db_path, monkeypatch):
+def test_profile_rejection_with_fallback_extractor_wired_does_not_corrupt_session(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     """Even with the Phase 22 fallback extractor present, a profile that
     genuinely still fails detection (all passes exhausted) must leave the
     session exactly as before: state back to WAITING_FOR_PROFILE, front_image
@@ -876,7 +885,7 @@ def test_profile_rejection_with_fallback_extractor_wired_does_not_corrupt_sessio
 
     asyncio.run(
         handlers.handle_photo(
-            message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path,
+            message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases,
             profile_fallback_extractor=object(),
         )
     )
@@ -887,7 +896,7 @@ def test_profile_rejection_with_fallback_extractor_wired_does_not_corrupt_sessio
     assert _last_edit_text(progress) == handlers.PROFILE_FACE_DETECTION_RETRY_TEXT
 
 
-def test_skip_command_calls_analyze_face_with_front_only(sessions, extractor_lock, db_path, monkeypatch):
+def test_skip_command_calls_analyze_face_with_front_only(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     front_arr = np.zeros((5, 5, 3), dtype=np.uint8)
     session = sessions.get_or_create(14)
     session.state = UserState.WAITING_FOR_PROFILE
@@ -898,7 +907,7 @@ def test_skip_command_calls_analyze_face_with_front_only(sessions, extractor_loc
     monkeypatch.setattr(handlers, "_send_report", AsyncMock())
 
     message = _make_message(14)
-    asyncio.run(handlers.cmd_skip(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.cmd_skip(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     run_analysis_mock.assert_awaited_once()
     args, kwargs = run_analysis_mock.call_args
@@ -907,9 +916,9 @@ def test_skip_command_calls_analyze_face_with_front_only(sessions, extractor_loc
     assert kwargs.get("embed_images") is True
 
 
-def test_skip_without_front_asks_for_front_first(sessions, extractor_lock, db_path):
+def test_skip_without_front_asks_for_front_first(sessions, extractor_lock, db_path, pending_purchases):
     message = _make_message(60)
-    asyncio.run(handlers.cmd_skip(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.cmd_skip(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
     assert "анфас" in message.answer.call_args[0][0].lower()
 
 
@@ -917,11 +926,15 @@ def test_skip_without_front_asks_for_front_first(sessions, extractor_lock, db_pa
 # Report generation / delivery (Phase 20: HTML is the ONLY document sent)
 # ---------------------------------------------------------------------------
 
-def test_html_renderer_receives_the_analysis_result(sessions, extractor_lock, db_path, monkeypatch):
+def test_pending_purchase_receives_the_analysis_result(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
+    """Monetization: render_html is no longer called synchronously by the
+    live flow (see test_html_report_is_free_no_longer_auto_sent below) --
+    what a fresh analysis now hands off is the AnalysisResult itself, held
+    in PendingPurchaseStore for a short TTL so a purchase made right after
+    seeing the free preview can render the HTML without re-running
+    analysis (see telegram_bot/pending_purchase.py)."""
     fake_result = _fake_result(front_ok=True, profile_ok=True)
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=fake_result))
-    render_html_mock = AsyncMock(side_effect=lambda result, path: path)
-    monkeypatch.setattr(handlers, "render_html", render_html_mock)
 
     front_arr = np.zeros((5, 5, 3), dtype=np.uint8)
     session = sessions.get_or_create(15)
@@ -929,16 +942,15 @@ def test_html_renderer_receives_the_analysis_result(sessions, extractor_lock, db
     session.front_image = front_arr
     message = _make_message(15, photo_bytes=_valid_sized_jpeg_bytes())
 
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
-    render_html_mock.assert_awaited_once()
-    called_result, _called_path = render_html_mock.call_args[0]
-    assert called_result is fake_result
+    assert pending_purchases.pop_if_valid(15) is fake_result
 
 
-def test_html_report_is_the_only_document_sent(sessions, extractor_lock, db_path, monkeypatch):
-    """Phase 20 sec.5/19: no main PDF, no separate recommendations PDF --
-    exactly one document (the HTML report) is sent by the live flow."""
+def test_html_report_is_free_no_longer_auto_sent(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
+    """Monetization: the full HTML report is now the paid product -- a
+    fresh analysis sends the free text preview (with a Buy button) and NO
+    document, unlike the old Phase 20 behavior this test used to guard."""
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=_fake_result(front_ok=True, profile_ok=True)))
     monkeypatch.setattr(handlers, "render_html", AsyncMock(side_effect=lambda result, path: path))
 
@@ -948,13 +960,15 @@ def test_html_report_is_the_only_document_sent(sessions, extractor_lock, db_path
     session.front_image = front_arr
     message = _make_message(16, photo_bytes=_valid_sized_jpeg_bytes())
 
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
-    assert message.answer_document.await_count == 1
-    assert message.answer_document.call_args_list[0].kwargs.get("caption") == handlers.HTML_REPORT_CAPTION
+    assert message.answer_document.await_count == 0
+    answer_texts = [call.args[0] for call in message.answer.call_args_list]
+    preview_texts = [t for t in answer_texts if t.startswith(handlers.FREE_PREVIEW_HEADER)]
+    assert len(preview_texts) == 1
 
 
-def test_progress_message_moves_through_expected_states(sessions, extractor_lock, db_path, monkeypatch):
+def test_progress_message_moves_through_expected_states(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=_fake_result(front_ok=True, profile_ok=True)))
     monkeypatch.setattr(handlers, "render_html", AsyncMock(side_effect=lambda result, path: path))
 
@@ -964,13 +978,12 @@ def test_progress_message_moves_through_expected_states(sessions, extractor_lock
     session.front_image = front_arr
     message = _make_message(17, photo_bytes=_valid_sized_jpeg_bytes())
 
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     progress = message.answer.return_value
     seen_texts = [call.args[0] for call in progress.edit_text.call_args_list]
     assert handlers.PROGRESS_ANALYZING in seen_texts
     assert handlers.PROGRESS_SCORING in seen_texts
-    assert handlers.PROGRESS_PDF in seen_texts
     assert handlers.PROGRESS_DONE in seen_texts
     # no internal technical names leaked into any progress text
     joined = " ".join(seen_texts).lower()
@@ -982,12 +995,12 @@ def test_progress_message_moves_through_expected_states(sessions, extractor_lock
 # Errors
 # ---------------------------------------------------------------------------
 
-def test_unexpected_analysis_exception_gives_safe_message(sessions, extractor_lock, db_path, monkeypatch):
+def test_unexpected_analysis_exception_gives_safe_message(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(side_effect=RuntimeError("boom -- internal detail")))
     sessions.get_or_create(18).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     message = _make_message(18, photo_bytes=_valid_sized_jpeg_bytes())
 
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     progress = message.answer.return_value
     text = _last_edit_text(progress)
@@ -997,9 +1010,13 @@ def test_unexpected_analysis_exception_gives_safe_message(sessions, extractor_lo
     assert sessions.get(18).state == UserState.WAITING_FOR_FRONT
 
 
-def test_html_generation_exception_gives_safe_message_not_traceback(sessions, extractor_lock, db_path, monkeypatch):
+def test_free_preview_generation_exception_gives_safe_message_not_traceback(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
+    """Monetization: building the free preview (score/tier/strengths via
+    build_recommendations) is now the critical path a failure here must be
+    reported through, not render_html (which no longer runs synchronously
+    -- see test_html_report_is_free_no_longer_auto_sent)."""
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=_fake_result(front_ok=True, profile_ok=True)))
-    monkeypatch.setattr(handlers, "render_html", AsyncMock(side_effect=OSError("disk full -- internal detail")))
+    monkeypatch.setattr(handlers, "build_recommendations", lambda result: (_ for _ in ()).throw(OSError("disk full -- internal detail")))
 
     front_arr = np.zeros((5, 5, 3), dtype=np.uint8)
     session = sessions.get_or_create(19)
@@ -1007,12 +1024,11 @@ def test_html_generation_exception_gives_safe_message_not_traceback(sessions, ex
     session.front_image = front_arr
     message = _make_message(19, photo_bytes=_valid_sized_jpeg_bytes())
 
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     progress = message.answer.return_value
     text = _last_edit_text(progress)
     assert text == handlers.REPORT_ERROR_TEXT
-    assert "disk full" not in text
     assert "disk full" not in text
 
 
@@ -1064,11 +1080,16 @@ def test_temporary_html_directory_is_cleaned_up_after_sending(monkeypatch):
 
 
 @requires_real_assets
-def test_html_report_sent_is_real_valid_html_with_no_raw_finding_keys(sessions, extractor_lock, db_path):
-    """Phase 19 end-to-end (real analyze_face + real render_html, only the
-    Telegram document delivery is mocked): the HTML document actually sent
-    to the user must be well-formed and must never contain a raw
-    Finding.title_key/description_key."""
+def test_html_report_sent_is_real_valid_html_with_no_raw_finding_keys(sessions, extractor_lock, db_path, pending_purchases):
+    """End-to-end (real analyze_face + real render_html): the HTML report,
+    now the PAID product (see cb_buy_full_report), must still be
+    well-formed and must never contain a raw Finding.title_key/
+    description_key. A fresh analysis no longer sends this document
+    automatically (see test_html_report_is_free_no_longer_auto_sent) --
+    this test exercises _send_html_report directly on the real
+    AnalysisResult handed off to PendingPurchaseStore, the same function
+    cb_buy_full_report will call once payment is confirmed, and the same
+    one history's cb_history_view already calls today."""
     from cv_pipeline.landmarks import FaceLandmarkExtractor
 
     front_bytes = open(PHOTOS_DIR / "front.jpg", "rb").read()
@@ -1077,16 +1098,22 @@ def test_html_report_sent_is_real_valid_html_with_no_raw_finding_keys(sessions, 
 
     with FaceLandmarkExtractor() as extractor:
         m1 = _make_message(62, photo_bytes=front_bytes)
-        asyncio.run(handlers.handle_photo(m1, sessions, extractor=extractor, extractor_lock=extractor_lock, db_path=db_path))
-
-        captured: dict[str, bytes] = {}
-
-        async def _capture_document(file_input, caption=None):
-            captured[caption] = Path(file_input.path).read_bytes()
+        asyncio.run(handlers.handle_photo(m1, sessions, extractor=extractor, extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
         m2 = _make_message(62, photo_bytes=profile_bytes)
-        m2.answer_document = AsyncMock(side_effect=_capture_document)
-        asyncio.run(handlers.handle_photo(m2, sessions, extractor=extractor, extractor_lock=extractor_lock, db_path=db_path))
+        asyncio.run(handlers.handle_photo(m2, sessions, extractor=extractor, extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
+
+    result = pending_purchases.pop_if_valid(62)
+    assert result is not None
+
+    captured: dict[str, bytes] = {}
+
+    async def _capture_document(file_input, caption=None):
+        captured[caption] = Path(file_input.path).read_bytes()
+
+    m3 = _make_message(62)
+    m3.answer_document = AsyncMock(side_effect=_capture_document)
+    asyncio.run(handlers._send_html_report(m3, result))
 
     assert handlers.HTML_REPORT_CAPTION in captured
     html_text = captured[handlers.HTML_REPORT_CAPTION].decode("utf-8")
@@ -1096,7 +1123,7 @@ def test_html_report_sent_is_real_valid_html_with_no_raw_finding_keys(sessions, 
     assert "description_key" not in html_text
 
 
-def test_session_cleared_after_successful_report(sessions, extractor_lock, db_path, monkeypatch):
+def test_session_cleared_after_successful_report(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=_fake_result(front_ok=True, profile_ok=True)))
     monkeypatch.setattr(handlers, "render_pdf", AsyncMock(side_effect=lambda result, path: path))
 
@@ -1106,12 +1133,12 @@ def test_session_cleared_after_successful_report(sessions, extractor_lock, db_pa
     session.front_image = front_arr
     message = _make_message(21, photo_bytes=_valid_sized_jpeg_bytes())
 
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     assert sessions.get(21) is None
 
 
-def test_session_cleared_on_unrecoverable_analysis_exception(sessions, extractor_lock, db_path, monkeypatch):
+def test_session_cleared_on_unrecoverable_analysis_exception(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     front_arr = np.zeros((5, 5, 3), dtype=np.uint8)
     session = sessions.get_or_create(22)
     session.state = UserState.WAITING_FOR_PROFILE
@@ -1119,7 +1146,7 @@ def test_session_cleared_on_unrecoverable_analysis_exception(sessions, extractor
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(side_effect=RuntimeError("boom")))
     message = _make_message(22, photo_bytes=_valid_sized_jpeg_bytes())
 
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     assert sessions.get(22) is None
 
@@ -1134,18 +1161,18 @@ def test_non_photo_message_gets_friendly_prompt():
     assert message.answer.call_args[0][0] == handlers.INVALID_CONTENT_TEXT
 
 
-def test_undecodable_photo_bytes_gets_friendly_prompt(sessions, extractor_lock, db_path):
+def test_undecodable_photo_bytes_gets_friendly_prompt(sessions, extractor_lock, db_path, pending_purchases):
     sessions.get_or_create(24).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     message = _make_message(24, photo_bytes=b"this is not an image at all")
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
     assert message.answer.call_args[0][0] == handlers.INVALID_CONTENT_TEXT
 
 
-def test_photo_while_already_processing_is_told_to_wait(sessions, extractor_lock, db_path):
+def test_photo_while_already_processing_is_told_to_wait(sessions, extractor_lock, db_path, pending_purchases):
     session = sessions.get_or_create(25)
     session.state = UserState.PROCESSING
     message = _make_message(25, photo_bytes=_valid_sized_jpeg_bytes())
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
     assert message.answer.call_args[0][0] == handlers.ALREADY_PROCESSING_TEXT
 
 
@@ -1154,31 +1181,31 @@ def test_photo_while_already_processing_is_told_to_wait(sessions, extractor_lock
 # confirmed Telegram photo-compression profile face-detection failures)
 # ---------------------------------------------------------------------------
 
-def test_document_with_valid_image_is_accepted_as_front(sessions, extractor_lock, db_path, monkeypatch):
+def test_document_with_valid_image_is_accepted_as_front(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=_fake_result(front_ok=True)))
     sessions.get_or_create(70).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     message = _make_document_message(70, document_bytes=_valid_sized_jpeg_bytes(), mime_type="image/jpeg", file_name="original.jpg")
 
-    asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     session = sessions.get(70)
     assert session.state == UserState.WAITING_FOR_PROFILE
     assert session.front_image is not None
 
 
-def test_document_accepted_by_extension_when_mime_type_missing(sessions, extractor_lock, db_path, monkeypatch):
+def test_document_accepted_by_extension_when_mime_type_missing(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     """Some clients omit mime_type on a document -- the file_name extension
     alone must be enough to accept a real image."""
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=_fake_result(front_ok=True)))
     sessions.get_or_create(71).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     message = _make_document_message(71, document_bytes=_valid_sized_jpeg_bytes(), mime_type=None, file_name="original.JPG")
 
-    asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     assert sessions.get(71).state == UserState.WAITING_FOR_PROFILE
 
 
-def test_document_png_is_accepted(sessions, extractor_lock, db_path, monkeypatch):
+def test_document_png_is_accepted(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     """Phase 20 sec.10 checklist: PNG document."""
     import cv2
 
@@ -1189,12 +1216,12 @@ def test_document_png_is_accepted(sessions, extractor_lock, db_path, monkeypatch
     assert ok
     message = _make_document_message(76, document_bytes=buffer.tobytes(), mime_type="image/png", file_name="original.png")
 
-    asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     assert sessions.get(76).state == UserState.WAITING_FOR_PROFILE
 
 
-def test_document_webp_is_accepted(sessions, extractor_lock, db_path, monkeypatch):
+def test_document_webp_is_accepted(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     """Phase 20 sec.10 checklist: WEBP document."""
     import cv2
 
@@ -1205,12 +1232,12 @@ def test_document_webp_is_accepted(sessions, extractor_lock, db_path, monkeypatc
     assert ok
     message = _make_document_message(77, document_bytes=buffer.tobytes(), mime_type="image/webp", file_name="original.webp")
 
-    asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     assert sessions.get(77).state == UserState.WAITING_FOR_PROFILE
 
 
-def test_document_too_large_for_telegram_gets_safe_message_not_crash(sessions, extractor_lock, db_path):
+def test_document_too_large_for_telegram_gets_safe_message_not_crash(sessions, extractor_lock, db_path, pending_purchases):
     """Phase 20 sec.10 checklist: 'слишком большой файл' -- Telegram's Bot
     API itself refuses to hand back a file over its own size limit via
     get_file (a real aiogram/Bot-API-level exception, not something this
@@ -1220,41 +1247,41 @@ def test_document_too_large_for_telegram_gets_safe_message_not_crash(sessions, e
     message = _make_document_message(78, document_bytes=_valid_sized_jpeg_bytes(), mime_type="image/jpeg", file_name="huge.jpg")
     message.bot.get_file = AsyncMock(side_effect=Exception("file is too big"))
 
-    asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     assert message.answer.call_args[0][0] == handlers.UNEXPECTED_ERROR_TEXT
     assert "too big" not in message.answer.call_args[0][0]
 
 
-def test_document_with_unsupported_type_is_rejected_without_downloading(sessions, extractor_lock, db_path):
+def test_document_with_unsupported_type_is_rejected_without_downloading(sessions, extractor_lock, db_path, pending_purchases):
     sessions.get_or_create(72).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     message = _make_document_message(72, document_bytes=b"%PDF-1.4 not an image", mime_type="application/pdf", file_name="report.pdf")
 
-    asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     assert message.answer.call_args[0][0] == handlers.UNSUPPORTED_DOCUMENT_TEXT
     message.bot.get_file.assert_not_awaited()
     assert sessions.get(72) is None or sessions.get(72).front_image is None
 
 
-def test_document_with_undecodable_bytes_but_valid_extension_gets_friendly_prompt(sessions, extractor_lock, db_path):
+def test_document_with_undecodable_bytes_but_valid_extension_gets_friendly_prompt(sessions, extractor_lock, db_path, pending_purchases):
     sessions.get_or_create(73).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     message = _make_document_message(73, document_bytes=b"this is not an image at all", mime_type="image/jpeg", file_name="broken.jpg")
 
-    asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     assert message.answer.call_args[0][0] == handlers.INVALID_CONTENT_TEXT
 
 
-def test_document_while_already_processing_is_told_to_wait(sessions, extractor_lock, db_path):
+def test_document_while_already_processing_is_told_to_wait(sessions, extractor_lock, db_path, pending_purchases):
     session = sessions.get_or_create(74)
     session.state = UserState.PROCESSING
     message = _make_document_message(74, document_bytes=_valid_sized_jpeg_bytes())
-    asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
     assert message.answer.call_args[0][0] == handlers.ALREADY_PROCESSING_TEXT
 
 
-def test_document_as_profile_reuses_the_same_finalize_path_as_photo(sessions, extractor_lock, db_path, monkeypatch):
+def test_document_as_profile_reuses_the_same_finalize_path_as_photo(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     """The whole point of the 📎 fallback: a document upload for the profile
     step must go through the exact same _finalize/run_analysis call as a
     photo upload -- no separate, duplicated analysis path."""
@@ -1268,7 +1295,7 @@ def test_document_as_profile_reuses_the_same_finalize_path_as_photo(sessions, ex
     monkeypatch.setattr(handlers, "render_html", AsyncMock(side_effect=lambda result, path: path))
 
     message = _make_document_message(75, document_bytes=_valid_sized_jpeg_bytes(), file_name="profile_original.jpg")
-    asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_document(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     run_analysis_mock.assert_awaited_once()
     args, _kwargs = run_analysis_mock.call_args
@@ -1401,22 +1428,17 @@ def test_end_to_end_smoke_front_and_profile_embeds_images(tmp_path):
 
 
 @requires_real_assets
-def test_full_telegram_conversation_start_to_html(tmp_path, db_path, monkeypatch):
-    """Complete /start -> front -> profile -> HTML report conversation
-    through the REAL handlers + REAL cv_pipeline (only the Telegram
-    document delivery itself is mocked, since there's no live Bot).
-    Phase 20 sec.5: HTML is now the only document sent -- see
-    handlers._send_html_report."""
+def test_full_telegram_conversation_start_to_html(tmp_path, db_path, pending_purchases, monkeypatch):
+    """Complete /start -> front -> profile -> free preview -> (paid) HTML
+    report conversation through the REAL handlers + REAL cv_pipeline (only
+    the Telegram document delivery itself is mocked, since there's no live
+    Bot). Monetization: the free preview (no document) is what a fresh
+    analysis sends now -- the HTML report is the paid product, generated
+    on demand via _send_html_report (what cb_buy_full_report will call
+    once payment is confirmed) from the AnalysisResult PendingPurchaseStore
+    held onto, not auto-sent."""
     sessions = SessionManager()
     lock = asyncio.Lock()
-
-    # the HTML lives in a tempfile.TemporaryDirectory that is deleted before
-    # handle_photo() returns (see handlers._send_html_report), so its
-    # size/bytes must be captured INSIDE this callback, not after the fact
-    captured_sizes = []
-
-    async def _capture_document(file_input, caption=None):
-        captured_sizes.append(Path(file_input.path).stat().st_size)
 
     from cv_pipeline.landmarks import FaceLandmarkExtractor
 
@@ -1437,18 +1459,35 @@ def test_full_telegram_conversation_start_to_html(tmp_path, db_path, monkeypatch
 
         front_bytes = open(PHOTOS_DIR / "front.jpg", "rb").read()
         m1 = _make_message(user_id, photo_bytes=front_bytes)
-        asyncio.run(handlers.handle_photo(m1, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path))
+        asyncio.run(handlers.handle_photo(m1, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path, pending_purchases=pending_purchases))
         assert sessions.get(user_id).state == UserState.WAITING_FOR_PROFILE
 
         profile_bytes = open(PHOTOS_DIR / "profile.jpg", "rb").read()
         m2 = _make_message(user_id, photo_bytes=profile_bytes)
-        m2.answer_document = AsyncMock(side_effect=_capture_document)
-        asyncio.run(handlers.handle_photo(m2, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path))
+        asyncio.run(handlers.handle_photo(m2, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path, pending_purchases=pending_purchases))
 
         assert sessions.get(user_id) is None  # cleared
-        # Phase 20 sec.5: exactly one document (the HTML report) is sent --
-        # no main PDF, no separate recommendations PDF.
-        assert m2.answer_document.await_count == 1
-        assert m2.answer_document.call_args_list[0].kwargs.get("caption") == handlers.HTML_REPORT_CAPTION
+        # no document sent for free -- only the text preview
+        assert m2.answer_document.await_count == 0
+        answer_texts = [call.args[0] for call in m2.answer.call_args_list]
+        assert any(t.startswith(handlers.FREE_PREVIEW_HEADER) for t in answer_texts)
+
+        # the result is held for a short-TTL purchase -- _send_html_report
+        # (what cb_buy_full_report will call once a payment is confirmed)
+        # still produces a real, non-empty HTML document from it
+        result = pending_purchases.pop_if_valid(user_id)
+        assert result is not None
+
+        captured_sizes = []
+
+        async def _capture_document(file_input, caption=None):
+            captured_sizes.append(Path(file_input.path).stat().st_size)
+
+        m3 = _make_message(user_id)
+        m3.answer_document = AsyncMock(side_effect=_capture_document)
+        asyncio.run(handlers._send_html_report(m3, result))
+
+        assert m3.answer_document.await_count == 1
+        assert m3.answer_document.call_args_list[0].kwargs.get("caption") == handlers.HTML_REPORT_CAPTION
         assert len(captured_sizes) == 1
         assert all(size > 0 for size in captured_sizes)

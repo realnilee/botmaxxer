@@ -54,6 +54,13 @@ def db_path(tmp_path) -> Path:
     return path
 
 
+@pytest.fixture
+def pending_purchases():
+    from telegram_bot.pending_purchase import PendingPurchaseStore
+
+    return PendingPurchaseStore()
+
+
 def _save(db_path: Path, user_id: int, result=None) -> int:
     return asyncio.run(services.save_analysis_to_history(db_path, user_id, result if result is not None else _synthetic_full_result()))
 
@@ -130,7 +137,7 @@ def _ok_photo(view):
     )
 
 
-def test_restart_during_inflight_analysis_does_not_wipe_newer_session(sessions, extractor_lock, monkeypatch, db_path):
+def test_restart_during_inflight_analysis_does_not_wipe_newer_session(sessions, extractor_lock, monkeypatch, db_path, pending_purchases):
     user_id = 900
     _give_consent(db_path, user_id)
     session = sessions.get_or_create(user_id)
@@ -155,7 +162,7 @@ def test_restart_during_inflight_analysis_does_not_wipe_newer_session(sessions, 
         finalize_task = asyncio.create_task(
             handlers._finalize(
                 user_id, chat, sessions, session.front_image, np.zeros((5, 5, 3), dtype=np.uint8),
-                extractor=object(), extractor_lock=extractor_lock, db_path="irrelevant.db",
+                extractor=object(), extractor_lock=extractor_lock, db_path="irrelevant.db", pending_purchases=pending_purchases,
             )
         )
         await started.wait()
@@ -179,7 +186,7 @@ def test_restart_during_inflight_analysis_does_not_wipe_newer_session(sessions, 
     assert final_session.state == UserState.WAITING_FOR_PROFILE
 
 
-def test_weird_sequence_start_photo_restart_photo_cancel_photo_start(sessions, extractor_lock, monkeypatch, db_path):
+def test_weird_sequence_start_photo_restart_photo_cancel_photo_start(sessions, extractor_lock, monkeypatch, db_path, pending_purchases):
     """/start -> photo -> /restart -> photo -> /cancel -> photo -> /start,
     per Phase 15 sec.4's explicit example -- must never crash and must
     leave the session in a sane, non-stale state at every step."""
@@ -204,7 +211,7 @@ def test_weird_sequence_start_photo_restart_photo_cancel_photo_start(sessions, e
     assert sessions.get(user_id).state == UserState.WAITING_FOR_FRONT
 
     m2 = _make_message(user_id, photo_bytes=_valid_sized_jpeg_bytes())
-    asyncio.run(handlers.handle_photo(m2, sessions, extractor=object(), extractor_lock=extractor_lock, db_path="irrelevant.db"))
+    asyncio.run(handlers.handle_photo(m2, sessions, extractor=object(), extractor_lock=extractor_lock, db_path="irrelevant.db", pending_purchases=pending_purchases))
     assert sessions.get(user_id).state == UserState.WAITING_FOR_PROFILE
 
     m3 = _make_message(user_id)
@@ -217,7 +224,7 @@ def test_weird_sequence_start_photo_restart_photo_cancel_photo_start(sessions, e
     assert sessions.get(user_id).state == UserState.WAITING_FOR_FRONT
 
     m4 = _make_message(user_id, photo_bytes=_valid_sized_jpeg_bytes())
-    asyncio.run(handlers.handle_photo(m4, sessions, extractor=object(), extractor_lock=extractor_lock, db_path="irrelevant.db"))
+    asyncio.run(handlers.handle_photo(m4, sessions, extractor=object(), extractor_lock=extractor_lock, db_path="irrelevant.db", pending_purchases=pending_purchases))
     assert sessions.get(user_id).state == UserState.WAITING_FOR_PROFILE
 
     m5 = _make_message(user_id)
@@ -231,14 +238,14 @@ def test_weird_sequence_start_photo_restart_photo_cancel_photo_start(sessions, e
     # handlers._fast_forward_past_consent_if_already_given) advances it
     # straight to WAITING_FOR_SEX without a real DB, "irrelevant.db" no
     # longer works here now that the consent check is real.
-    asyncio.run(handlers.handle_photo(m6, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path))
+    asyncio.run(handlers.handle_photo(m6, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
     # a brand-new session (post-/cancel) asks for sex first, same as any fresh session
     assert sessions.get(user_id).state == UserState.WAITING_FOR_SEX
 
     sex_cb3 = _make_callback(user_id, "sex:male")
     asyncio.run(handlers.cb_sex_male(sex_cb3, sessions))
     m6b = _make_message(user_id, photo_bytes=_valid_sized_jpeg_bytes())
-    asyncio.run(handlers.handle_photo(m6b, sessions, extractor=object(), extractor_lock=extractor_lock, db_path="irrelevant.db"))
+    asyncio.run(handlers.handle_photo(m6b, sessions, extractor=object(), extractor_lock=extractor_lock, db_path="irrelevant.db", pending_purchases=pending_purchases))
     assert sessions.get(user_id).state == UserState.WAITING_FOR_PROFILE  # treated as a fresh front photo
 
     m7 = _make_message(user_id)
@@ -327,7 +334,7 @@ def test_non_photo_content_types_get_friendly_prompt(field):
     assert message.answer.call_args[0][0] == handlers.INVALID_CONTENT_TEXT
 
 
-def test_multiple_photo_sizes_uses_the_largest(sessions, extractor_lock, monkeypatch):
+def test_multiple_photo_sizes_uses_the_largest(sessions, extractor_lock, monkeypatch, pending_purchases):
     """Telegram sends several PhotoSize entries per photo (thumbnail ...
     full resolution) -- handle_photo must pick the LAST (highest-resolution)
     one, per its own documented convention."""
@@ -347,15 +354,15 @@ def test_multiple_photo_sizes_uses_the_largest(sessions, extractor_lock, monkeyp
 
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=empty_result(front_photo=_ok_photo("front"))))
 
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path="irrelevant.db"))
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path="irrelevant.db", pending_purchases=pending_purchases))
 
     assert captured_file_ids == ["large"]
 
 
-def test_undecodable_bytes_disguised_as_photo_gives_friendly_prompt(sessions, extractor_lock):
+def test_undecodable_bytes_disguised_as_photo_gives_friendly_prompt(sessions, extractor_lock, pending_purchases):
     sessions.get_or_create(1).state = UserState.WAITING_FOR_FRONT  # sex already answered in this scenario
     message = _make_message(1, photo_bytes=b"\xff\xd8\xff this is not really a valid jpeg stream at all")
-    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path="irrelevant.db"))
+    asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path="irrelevant.db", pending_purchases=pending_purchases))
     assert message.answer.call_args[0][0] == handlers.INVALID_CONTENT_TEXT
 
 

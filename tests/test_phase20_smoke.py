@@ -32,6 +32,7 @@ import pytest
 import telegram_bot.handlers as handlers
 import telegram_bot.history as history
 import telegram_bot.services as services
+from telegram_bot.pending_purchase import PendingPurchaseStore
 from telegram_bot.session import SessionManager
 from telegram_bot.states import UserState
 from tests.test_telegram_bot import _make_document_message, _make_message
@@ -61,6 +62,7 @@ def test_phase20_real_photo_full_lifecycle_a_through_k(db_path):
     profile_bytes = (PHOTOS_DIR / "profile.jpg").read_bytes()
     sessions = SessionManager()
     lock = asyncio.Lock()
+    pending_purchases = PendingPurchaseStore()
     measurements: dict[str, dict] = {}
 
     with FaceLandmarkExtractor() as extractor:
@@ -68,7 +70,7 @@ def test_phase20_real_photo_full_lifecycle_a_through_k(db_path):
         user_a = 20001
         sessions.get_or_create(user_a).state = UserState.WAITING_FOR_FRONT  # sex prompt covered elsewhere
         m_a = _make_message(user_a, photo_bytes=front_bytes)
-        asyncio.run(handlers.handle_photo(m_a, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path))
+        asyncio.run(handlers.handle_photo(m_a, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path, pending_purchases=pending_purchases))
         assert sessions.get(user_a).state == UserState.WAITING_FOR_PROFILE
         measurements["A_front_as_photo"] = {"accepted": True}
 
@@ -76,7 +78,7 @@ def test_phase20_real_photo_full_lifecycle_a_through_k(db_path):
         user_b = 20002
         sessions.get_or_create(user_b).state = UserState.WAITING_FOR_FRONT  # sex prompt covered elsewhere
         m_b = _make_document_message(user_b, document_bytes=front_bytes, mime_type="image/jpeg", file_name="front.jpg")
-        asyncio.run(handlers.handle_document(m_b, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path))
+        asyncio.run(handlers.handle_document(m_b, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path, pending_purchases=pending_purchases))
         assert sessions.get(user_b).state == UserState.WAITING_FOR_PROFILE
         measurements["B_front_as_document"] = {"accepted": True}
 
@@ -104,24 +106,36 @@ def test_phase20_real_photo_full_lifecycle_a_through_k(db_path):
         assert not d_result.profile_photo.rejected
 
         # --- E: complete front + profile flow through the REAL handlers ---------
+        # Monetization: a fresh analysis now sends the free text preview (no
+        # document) and holds the AnalysisResult in PendingPurchaseStore --
+        # the HTML report (scenarios F/G below) is generated on demand from
+        # that, the same way cb_buy_full_report will once payment is wired up.
         user_e = 20003
         sessions.get_or_create(user_e).state = UserState.WAITING_FOR_FRONT  # sex prompt covered elsewhere
         m_e1 = _make_message(user_e, photo_bytes=front_bytes)
-        asyncio.run(handlers.handle_photo(m_e1, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path))
+        asyncio.run(handlers.handle_photo(m_e1, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path, pending_purchases=pending_purchases))
         assert sessions.get(user_e).state == UserState.WAITING_FOR_PROFILE
+
+        m_e2 = _make_message(user_e, photo_bytes=profile_bytes)
+        asyncio.run(handlers.handle_photo(m_e2, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path, pending_purchases=pending_purchases))
+        assert sessions.get(user_e) is None  # cleared after success
+        assert m_e2.answer_document.await_count == 0  # free preview only, no document yet
+        preview_texts = [call.args[0] for call in m_e2.answer.call_args_list if call.args and call.args[0].startswith(handlers.FREE_PREVIEW_HEADER)]
+        assert len(preview_texts) == 1
+        measurements["E_complete_flow"] = {"completed": True}
+
+        # --- F: HTML generation (paid product, generated on demand) -------------
+        e_result = pending_purchases.pop_if_valid(user_e)
+        assert e_result is not None
 
         captured_docs: dict[str, bytes] = {}
 
         async def _capture_document(file_input, caption=None):
             captured_docs[caption] = Path(file_input.path).read_bytes()
 
-        m_e2 = _make_message(user_e, photo_bytes=profile_bytes)
-        m_e2.answer_document = AsyncMock(side_effect=_capture_document)
-        asyncio.run(handlers.handle_photo(m_e2, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path))
-        assert sessions.get(user_e) is None  # cleared after success
-        measurements["E_complete_flow"] = {"completed": True}
-
-        # --- F: HTML generation (exactly one document, the HTML report) ---------
+        m_e2b = _make_message(user_e)
+        m_e2b.answer_document = AsyncMock(side_effect=_capture_document)
+        asyncio.run(handlers._send_html_report(m_e2b, e_result))
         assert list(captured_docs.keys()) == [handlers.HTML_REPORT_CAPTION]
         html_text = captured_docs[handlers.HTML_REPORT_CAPTION].decode("utf-8")
         assert "<!doctype html>" in html_text.lower()
@@ -132,6 +146,10 @@ def test_phase20_real_photo_full_lifecycle_a_through_k(db_path):
         assert "🎯 Рекомендации" in html_text
         assert "title_key" not in html_text and "description_key" not in html_text
         measurements["G_recommendations_in_html"] = {"present": True}
+
+        # H (save to SQLite history) below reads from the DB, not from
+        # e_result -- save_analysis_to_history already ran inside _finalize
+        # for user_e regardless of whether the HTML was ever generated above.
 
         # --- H: save (already happened as part of E -- confirm via history) -----
         records, total = asyncio.run(services.list_history(db_path, user_e, page=0))
@@ -170,10 +188,9 @@ def test_phase20_real_photo_full_lifecycle_a_through_k(db_path):
         # a second saved evaluation (real analyze_face, needed for K) --------
         sessions.get_or_create(user_e).state = UserState.WAITING_FOR_FRONT  # sex prompt covered elsewhere
         m_e3 = _make_message(user_e, photo_bytes=front_bytes)
-        asyncio.run(handlers.handle_photo(m_e3, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path))
+        asyncio.run(handlers.handle_photo(m_e3, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path, pending_purchases=pending_purchases))
         m_e4 = _make_message(user_e, photo_bytes=profile_bytes)
-        m_e4.answer_document = AsyncMock()
-        asyncio.run(handlers.handle_photo(m_e4, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path))
+        asyncio.run(handlers.handle_photo(m_e4, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path, pending_purchases=pending_purchases))
         records, total = asyncio.run(services.list_history(db_path, user_e, page=0))
         assert total == 2
         newer_id = max(r.id for r in records)

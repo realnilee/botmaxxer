@@ -29,6 +29,7 @@ from telegram_bot import history
 from telegram_bot.history import AnalysisRecord
 from telegram_bot.keyboards import (
     CB_ADD_PROFILE,
+    CB_BUY_FULL_REPORT,
     CB_CONSENT_AGREE,
     CB_CONTINUE_FRONT_ONLY,
     CB_DELETE_ALL_NO,
@@ -46,9 +47,12 @@ from telegram_bot.keyboards import (
     MENU_HELP_TEXT,
     MENU_HISTORY_TEXT,
     MENU_NEW_ANALYSIS_TEXT,
+    MENU_SHOP_TEXT,
+    PRICE_FULL_REPORT_RUB,
     cancel_keyboard,
     consent_keyboard,
     delete_all_confirm_keyboard,
+    free_preview_keyboard,
     history_compare_select_keyboard,
     history_delete_confirm_keyboard,
     history_entry_keyboard,
@@ -57,9 +61,11 @@ from telegram_bot.keyboards import (
     rejection_keyboard,
     resume_keyboard,
     sex_selection_keyboard,
+    shop_keyboard,
     start_keyboard,
     waiting_for_profile_keyboard,
 )
+from telegram_bot.pending_purchase import PendingPurchaseStore
 from telegram_bot.ratelimit import RateLimiter
 from telegram_bot.services import (
     HISTORY_PAGE_SIZE,
@@ -322,6 +328,36 @@ RECOMMENDATIONS_PRIORITIES_HEADER = "🎯 На что обратить вним�
 RECOMMENDATIONS_STRENGTHS_HEADER = "💪 Сильные стороны:"
 RECOMMENDATIONS_PDF_CAPTION = "🎯 Рекомендации"
 
+# Monetization: free preview (score + tier + up to 3 strengths, text only)
+# shown instead of the full HTML report -- see _format_free_preview and
+# _finalize. The full report (metrics, photo annotations, personalized
+# recommendations) is the paid product, see keyboards.PRICE_FULL_REPORT_RUB.
+FREE_PREVIEW_HEADER = "📊 Оценка готова"
+FREE_PREVIEW_STRENGTHS_HEADER = "💪 Сильные стороны:"
+FREE_PREVIEW_UPSELL_TEXT = (
+    "Это только начало разбора. В полном отчёте — все метрики лица с "
+    "аннотациями на твоём фото и персональные рекомендации."
+)
+
+# Shown by /shop and the "💳 Магазин" menu button -- must work WITHOUT a
+# prior analysis (see _send_shop_screen), since this is also the screen
+# Telegram's payment-provider verification form asks for a screenshot of
+# (product description + fixed price + a buy button).
+SHOP_SCREEN_TEXT = (
+    "💳 Botmaxxer — AI-анализ лица\n\n"
+    "Полный разбор внешности по фото: подробные метрики лица, аннотации "
+    "прямо на твоём фото и персональные рекомендации.\n\n"
+    f"Полный HTML-отчёт — {PRICE_FULL_REPORT_RUB}₽"
+)
+
+# Placeholder until the ЮKassa provider token is issued (see
+# cb_buy_full_report's docstring) -- no send_invoice call yet, tapping Buy
+# always shows this instead of a real payment sheet.
+PAYMENTS_COMING_SOON_TEXT = (
+    "Оплата картой скоро будет доступна — сейчас мы подключаем платёжную "
+    "систему. Загляните позже 🙏"
+)
+
 # Phase 15: a forged, hand-crafted, or stale (pre-restart) callback_data
 # string is never trusted to parse cleanly -- see _parse_callback_int/
 # _parse_callback_two_ints below and Phase 15 sec.6.
@@ -420,6 +456,34 @@ def _format_recommendations_summary(result: AnalysisResult, recommendations: Rec
         lines.append(RECOMMENDATIONS_STRENGTHS_HEADER)
         for item in recommendations.strengths:
             lines.append(f"• {item.title}")
+    return "\n".join(lines)
+
+
+_FREE_PREVIEW_MAX_STRENGTHS = 3
+
+
+def _format_free_preview(result: AnalysisResult, recommendations: RecommendationResult) -> str:
+    """Monetization: what a user sees for free after an analysis --
+    score + PSL tier + up to _FREE_PREVIEW_MAX_STRENGTHS strengths, text
+    only, no file. Deliberately narrower than the old
+    _format_recommendations_summary (no priorities/weak points, no metric
+    scores) -- everything beyond this teaser is the paid HTML report (see
+    keyboards.PRICE_FULL_REPORT_RUB and free_preview_keyboard()).
+    recommendations.strengths is the SAME list/ranking the full report's
+    strengths section uses (cv_pipeline/recommendations.py), just capped
+    shorter and title-only (no description) here."""
+    score = result.psl.score_0_100 if result.psl is not None else None
+    tier = result.psl.tier_label if result.psl is not None else None
+    lines = [FREE_PREVIEW_HEADER, ""]
+    lines.append(f"Оценка: {score:.1f}/100" if score is not None else "Оценка: н/д")
+    lines.append(f"PSL: {_format_history_tier(tier)}")
+    if recommendations.strengths:
+        lines.append("")
+        lines.append(FREE_PREVIEW_STRENGTHS_HEADER)
+        for item in recommendations.strengths[:_FREE_PREVIEW_MAX_STRENGTHS]:
+            lines.append(f"• {item.title}")
+    lines.append("")
+    lines.append(FREE_PREVIEW_UPSELL_TEXT)
     return "\n".join(lines)
 
 
@@ -600,10 +664,10 @@ async def cmd_cancel(message: Message, sessions: SessionManager) -> None:
 @router.message(Command("skip"))
 async def cmd_skip(
     message: Message, sessions: SessionManager, extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock,
-    db_path: Path, analysis_rate_limiter: Optional[RateLimiter] = None,
+    db_path: Path, pending_purchases: PendingPurchaseStore, analysis_rate_limiter: Optional[RateLimiter] = None,
 ) -> None:
     await _continue_front_only(
-        message.from_user.id, message, sessions, extractor, extractor_lock, db_path,
+        message.from_user.id, message, sessions, extractor, extractor_lock, db_path, pending_purchases,
         analysis_rate_limiter=analysis_rate_limiter,
     )
 
@@ -622,6 +686,22 @@ async def cmd_help(message: Message) -> None:
 @router.message(Command("compare"))
 async def cmd_compare(message: Message, db_path: Path) -> None:
     await _send_compare_start(message, message.from_user.id, db_path)
+
+
+async def _send_shop_screen(message: Message) -> None:
+    """Deliberately independent of Session/db_path/any prior analysis --
+    reachable cold, right after /start, with no photo ever sent. This is
+    also the exact screen Telegram's payment-provider verification form
+    asks for a screenshot of (product description + a fixed price + a buy
+    button), so it must work standalone, not as a step inside the analysis
+    flow."""
+    logger.info("user_id=%s event=shop_viewed", message.from_user.id)
+    await message.answer(SHOP_SCREEN_TEXT, reply_markup=shop_keyboard())
+
+
+@router.message(Command("shop"))
+async def cmd_shop(message: Message) -> None:
+    await _send_shop_screen(message)
 
 
 # ---------------------------------------------------------------------------
@@ -651,6 +731,11 @@ async def menu_help(message: Message) -> None:
     await cmd_help(message)
 
 
+@router.message(F.text == MENU_SHOP_TEXT)
+async def menu_shop(message: Message) -> None:
+    await _send_shop_screen(message)
+
+
 # ---------------------------------------------------------------------------
 # Callback (inline button) handlers
 # ---------------------------------------------------------------------------
@@ -659,6 +744,27 @@ async def menu_help(message: Message) -> None:
 async def cb_start_analysis(callback: CallbackQuery, sessions: SessionManager, db_path: Path) -> None:
     await callback.answer()
     await _consent_or_sex_prompt(callback.message, sessions, db_path, callback.from_user.id)
+
+
+@router.callback_query(F.data == CB_BUY_FULL_REPORT)
+async def cb_buy_full_report(callback: CallbackQuery) -> None:
+    """Monetization: no ЮKassa provider token exists yet (Telegram only
+    issues one after reviewing screenshots of exactly this button + the
+    /shop screen, see SHOP_SCREEN_TEXT/_send_shop_screen) -- tapping Buy
+    always shows PAYMENTS_COMING_SOON_TEXT for now, from BOTH the
+    free-preview keyboard and the /shop keyboard (same callback_data, see
+    keyboards.free_preview_keyboard/shop_keyboard).
+
+    Once a token is issued, this becomes a send_invoice call; a successful
+    payment's handler reads the buyer's AnalysisResult via
+    pending_purchases.pop_if_valid(user_id) (see PendingPurchaseStore's
+    module docstring for why that's a short-TTL store separate from
+    Session) and calls _send_html_report -- a miss there (TTL expired, or
+    the tap came from /shop with no analysis this session) means asking the
+    user to send a photo again, never producing a broken report."""
+    await callback.answer()
+    logger.info("user_id=%s event=buy_tapped_payments_not_yet_live", callback.from_user.id)
+    await callback.message.answer(PAYMENTS_COMING_SOON_TEXT)
 
 
 async def _send_photo_instructions(chat: Message, user_id: int) -> None:
@@ -735,11 +841,11 @@ async def cb_retry(callback: CallbackQuery, sessions: SessionManager) -> None:
 @router.callback_query(F.data == CB_CONTINUE_FRONT_ONLY)
 async def cb_continue_front_only(
     callback: CallbackQuery, sessions: SessionManager, extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock,
-    db_path: Path, analysis_rate_limiter: Optional[RateLimiter] = None,
+    db_path: Path, pending_purchases: PendingPurchaseStore, analysis_rate_limiter: Optional[RateLimiter] = None,
 ) -> None:
     await callback.answer()
     await _continue_front_only(
-        callback.from_user.id, callback.message, sessions, extractor, extractor_lock, db_path,
+        callback.from_user.id, callback.message, sessions, extractor, extractor_lock, db_path, pending_purchases,
         analysis_rate_limiter=analysis_rate_limiter,
     )
 
@@ -1060,6 +1166,7 @@ async def _download_and_decode(message: Message, file_id: str, *, source: str) -
 async def _dispatch_incoming_image(
     message: Message, sessions: SessionManager, session: Session, image_bgr: np.ndarray,
     extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock, db_path: Path,
+    pending_purchases: PendingPurchaseStore,
     profile_fallback_extractor: Optional[FaceLandmarkExtractor] = None,
     analysis_rate_limiter: Optional[RateLimiter] = None,
 ) -> None:
@@ -1088,7 +1195,7 @@ async def _dispatch_incoming_image(
         )
     else:
         await _handle_profile(
-            user_id, message, sessions, session, image_bgr, extractor, extractor_lock, db_path,
+            user_id, message, sessions, session, image_bgr, extractor, extractor_lock, db_path, pending_purchases,
             profile_fallback_extractor=profile_fallback_extractor, analysis_rate_limiter=analysis_rate_limiter,
         )
 
@@ -1096,7 +1203,7 @@ async def _dispatch_incoming_image(
 @router.message(F.photo)
 async def handle_photo(
     message: Message, sessions: SessionManager, extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock,
-    db_path: Path, profile_fallback_extractor: Optional[FaceLandmarkExtractor] = None,
+    db_path: Path, pending_purchases: PendingPurchaseStore, profile_fallback_extractor: Optional[FaceLandmarkExtractor] = None,
     analysis_rate_limiter: Optional[RateLimiter] = None,
 ) -> None:
     user_id = message.from_user.id
@@ -1126,7 +1233,7 @@ async def handle_photo(
         return
 
     await _dispatch_incoming_image(
-        message, sessions, session, image_bgr, extractor, extractor_lock, db_path,
+        message, sessions, session, image_bgr, extractor, extractor_lock, db_path, pending_purchases,
         profile_fallback_extractor=profile_fallback_extractor, analysis_rate_limiter=analysis_rate_limiter,
     )
 
@@ -1134,7 +1241,7 @@ async def handle_photo(
 @router.message(F.document)
 async def handle_document(
     message: Message, sessions: SessionManager, extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock,
-    db_path: Path, profile_fallback_extractor: Optional[FaceLandmarkExtractor] = None,
+    db_path: Path, pending_purchases: PendingPurchaseStore, profile_fallback_extractor: Optional[FaceLandmarkExtractor] = None,
     analysis_rate_limiter: Optional[RateLimiter] = None,
 ) -> None:
     """Phase 19 sec.13: 📎 'send the original' fallback -- Telegram does not
@@ -1177,7 +1284,7 @@ async def handle_document(
         return
 
     await _dispatch_incoming_image(
-        message, sessions, session, image_bgr, extractor, extractor_lock, db_path,
+        message, sessions, session, image_bgr, extractor, extractor_lock, db_path, pending_purchases,
         profile_fallback_extractor=profile_fallback_extractor, analysis_rate_limiter=analysis_rate_limiter,
     )
 
@@ -1229,18 +1336,19 @@ async def _handle_front(
 async def _handle_profile(
     user_id: int, chat: Message, sessions: SessionManager, session: Session, image_bgr: np.ndarray,
     extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock, db_path: Path,
+    pending_purchases: PendingPurchaseStore,
     profile_fallback_extractor: Optional[FaceLandmarkExtractor] = None,
     analysis_rate_limiter: Optional[RateLimiter] = None,
 ) -> None:
     await _finalize(
-        user_id, chat, sessions, session.front_image, image_bgr, extractor, extractor_lock, db_path,
+        user_id, chat, sessions, session.front_image, image_bgr, extractor, extractor_lock, db_path, pending_purchases,
         profile_fallback_extractor=profile_fallback_extractor, analysis_rate_limiter=analysis_rate_limiter,
     )
 
 
 async def _continue_front_only(
     user_id: int, chat: Message, sessions: SessionManager, extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock,
-    db_path: Path, analysis_rate_limiter: Optional[RateLimiter] = None,
+    db_path: Path, pending_purchases: PendingPurchaseStore, analysis_rate_limiter: Optional[RateLimiter] = None,
 ) -> None:
     session = sessions.get(user_id)
     if session is not None and session.state == UserState.PROCESSING:
@@ -1251,7 +1359,7 @@ async def _continue_front_only(
         return
     logger.info("user_id=%s event=continue_front_only", user_id)
     await _finalize(
-        user_id, chat, sessions, session.front_image, None, extractor, extractor_lock, db_path,
+        user_id, chat, sessions, session.front_image, None, extractor, extractor_lock, db_path, pending_purchases,
         analysis_rate_limiter=analysis_rate_limiter,
     )
 
@@ -1270,6 +1378,7 @@ def _rejection_text(photo: Optional[PhotoMetadata]) -> str:
 async def _finalize(
     user_id: int, chat: Message, sessions: SessionManager, front_image: np.ndarray, profile_image: Optional[np.ndarray],
     extractor: FaceLandmarkExtractor, extractor_lock: asyncio.Lock, db_path: Path,
+    pending_purchases: PendingPurchaseStore,
     profile_fallback_extractor: Optional[FaceLandmarkExtractor] = None,
     analysis_rate_limiter: Optional[RateLimiter] = None,
 ) -> None:
@@ -1348,40 +1457,38 @@ async def _finalize(
         "user_id=%s event=analysis_accepted has_profile=%s profile_yaw=%s", user_id, profile_image is not None, profile_yaw,
     )
     await _safe_edit(progress, PROGRESS_SCORING)
-    await _safe_edit(progress, PROGRESS_PDF)
 
-    # Phase 20 sec.5/19: HTML is now the ONLY report the Telegram flow
-    # sends -- the critical path (a failure here IS reported to the user,
-    # matching what the main PDF used to be). render_pdf/_send_report are
-    # kept defined below for compatibility/tests but are no longer called
-    # from this flow.
+    # Monetization: the full HTML report (metrics, photo annotations,
+    # recommendations) is now the PAID product -- what every analysis gets
+    # for free is a short text-only preview (score + tier + top strengths,
+    # see _format_free_preview) plus a Buy button. The critical path (a
+    # failure here IS reported to the user) is now building/sending that
+    # preview, not HTML generation -- render_html only runs once payment is
+    # confirmed (see cb_buy_full_report) or via the legacy render_pdf/
+    # _send_report/_send_html_report paths kept for history/tests.
     try:
-        await _send_html_report(chat, result)
+        recommendations = build_recommendations(result)
+        await chat.answer(_format_free_preview(result, recommendations), reply_markup=free_preview_keyboard())
         await _safe_edit(progress, PROGRESS_DONE)
-        logger.info("user_id=%s event=html_generated", user_id)
+        logger.info("user_id=%s event=free_preview_sent", user_id)
     except Exception:
-        logger.exception("user_id=%s event=html_generation_failed", user_id)
+        logger.exception("user_id=%s event=free_preview_failed", user_id)
         await _safe_edit(progress, REPORT_ERROR_TEXT)
         return
     finally:
         elapsed = time.monotonic() - started
         logger.info("user_id=%s event=processing_finished processing_time=%.2f", user_id, elapsed)
 
-    # Phase 14 / Phase 20 sec.5: best-effort, non-blocking short in-chat
-    # recommendations SUMMARY -- the full recommendations (title +
-    # description for every item) already live INSIDE the HTML report just
-    # sent (see cv_pipeline/html_report.py::_render_recommendations); this
-    # is a quick glance, not a second delivery of the same content, and no
-    # longer sends a separate recommendations PDF.
-    try:
-        recommendations = build_recommendations(result)
-        await _send_recommendations_summary(chat, result, recommendations)
-    except Exception:
-        logger.exception("user_id=%s event=recommendations_failed", user_id)
+    # Holds the embed_images=True result (with the user's own photo) just
+    # long enough to complete a purchase made right after seeing the free
+    # preview, WITHOUT keeping it in Session -- see
+    # telegram_bot/pending_purchase.py's module docstring for why Session
+    # specifically must not be the place this lives.
+    pending_purchases.put(user_id, result)
 
     # Phase 12: only a genuinely successful, non-rejected analysis reaches
     # this point (both rejection branches above already returned) -- save
-    # AFTER the PDF is safely in the user's hands, and a DB hiccup here
+    # AFTER the preview is safely in the user's hands, and a DB hiccup here
     # must never retroactively spoil an otherwise-successful report or
     # crash the bot (Phase 12 sec.15) -- best-effort, logged, swallowed.
     try:

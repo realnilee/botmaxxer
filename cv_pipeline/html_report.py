@@ -280,10 +280,25 @@ def _render_overall(result: AnalysisResult) -> str:
       {community_line}
       <p class="tier-name">{tier_ru}</p>
     </div>"""
+    # the user's own front photo, shown as a small portrait alongside the
+    # score so the overall card reads as "your result", not an abstract
+    # number -- reuses the SAME EmbeddedImage already produced for the
+    # per-metric annotation backgrounds (see image_for()/EmbeddedImage in
+    # build_html and _render_annotation_svg above), no new encoding path.
+    # None whenever the report wasn't generated with embed_images=True or
+    # was reconstructed from history (front_image is always stripped before
+    # persisting, see telegram_bot/services.py::_strip_embedded_images) --
+    # the portrait is simply omitted rather than showing a placeholder.
+    portrait_html = (
+        f'<img class="overall-portrait" src="{_esc(result.front_image.data_uri)}" alt="Ваше фото" width="{result.front_image.width}" height="{result.front_image.height}" />'
+        if result.front_image is not None
+        else ""
+    )
     return f"""
 <section class="card overall-card" aria-labelledby="overall-heading">
   <h2 id="overall-heading">Эстетическая оценка лица</h2>
   <div class="overall-score-row">
+    {portrait_html}
     <div class="score-block">
       <p class="score-eyebrow">PSL SCORE</p>
       <div class="score-number reveal-score">{_fmt_num(psl.score_0_100)}<span class="score-scale">/100</span></div>
@@ -631,6 +646,7 @@ h4 { font-size: 1rem; margin: 0 0 0.4rem; }
 .card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 10px; padding: 1.25rem; margin-bottom: 1rem; }
 .card-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; }
 .overall-score-row { display: flex; align-items: center; gap: 2rem; flex-wrap: wrap; }
+.overall-portrait { width: 84px; height: 84px; border-radius: 12px; object-fit: cover; border: 1px solid var(--border); flex-shrink: 0; }
 .score-block { display: flex; flex-direction: column; gap: 0.1rem; }
 .score-eyebrow { font-size: 0.72rem; font-weight: 700; letter-spacing: 0.08em; color: var(--muted); margin: 0; }
 .score-number { font-size: 3rem; font-weight: 700; color: var(--accent); line-height: 1; }
@@ -715,6 +731,7 @@ footer { text-align: center; color: var(--muted); font-size: 0.75rem; margin-top
 @media (max-width: 480px) {
   .score-number { font-size: 2.2rem; }
   .overall-score-row { gap: 0.75rem; }
+  .overall-portrait { width: 64px; height: 64px; }
   .card { padding: 1rem; }
   .tier-block { padding-left: 1rem; }
 }

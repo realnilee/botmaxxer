@@ -85,6 +85,43 @@ def test_overall_score_rendered():
 
 
 @requires_real_assets
+def test_overall_card_shows_a_portrait_when_front_image_is_embedded():
+    """The overall-score card now also shows the user's own front photo
+    (see _render_overall's portrait_html) so the report reads as "your
+    result", not just an abstract number -- reuses the SAME EmbeddedImage
+    already produced for the per-metric annotation backgrounds, no new
+    encoding path."""
+    import dataclasses
+
+    from cv_pipeline.presentation_types import EmbeddedImage
+
+    result = dataclasses.replace(
+        _real_full_result(), front_image=EmbeddedImage(data_uri="data:image/jpeg;base64,Zm9v", width=100, height=120),
+    )
+    html_text = build_html(result)
+    start = html_text.index('id="overall-heading"')
+    end = html_text.index("</section>", start)
+    overall_section = html_text[start:end]
+    assert 'class="overall-portrait"' in overall_section
+    assert 'src="data:image/jpeg;base64,Zm9v"' in overall_section
+
+
+@requires_real_assets
+def test_overall_card_has_no_portrait_when_front_image_is_absent():
+    """The common case (no embed_images=True, or a report reconstructed
+    from history where front_image is always stripped, see
+    telegram_bot/services.py::_strip_embedded_images) must render cleanly
+    with no <img> placeholder, not a broken/empty src attribute."""
+    result = _real_full_result()
+    assert result.front_image is None
+    html_text = build_html(result)
+    start = html_text.index('id="overall-heading"')
+    end = html_text.index("</section>", start)
+    overall_section = html_text[start:end]
+    assert "overall-portrait" not in overall_section
+
+
+@requires_real_assets
 def test_categories_rendered_with_confidence_and_coverage():
     """Phase 20 sec.6: category names must be Russian, never the raw
     English category key (structural/harmony/presentation), specifically
