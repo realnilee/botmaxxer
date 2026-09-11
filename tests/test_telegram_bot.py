@@ -26,6 +26,7 @@ import telegram_bot.services as services
 from cv_pipeline.presentation_types import EmbeddedImage, PhotoMetadata
 from telegram_bot.keyboards import (
     CB_ADD_PROFILE,
+    CB_BUY_FULL_REPORT,
     CB_CONTINUE_FRONT_ONLY,
     CB_RESTART,
     CB_RESUME,
@@ -33,6 +34,7 @@ from telegram_bot.keyboards import (
     CB_SEX_FEMALE,
     CB_SEX_MALE,
     CB_START_ANALYSIS,
+    PRICE_FULL_REPORT_RUB,
 )
 from telegram_bot.session import SessionManager
 from telegram_bot.states import UserState
@@ -1491,3 +1493,115 @@ def test_full_telegram_conversation_start_to_html(tmp_path, db_path, pending_pur
         assert m3.answer_document.call_args_list[0].kwargs.get("caption") == handlers.HTML_REPORT_CAPTION
         assert len(captured_sizes) == 1
         assert all(size > 0 for size in captured_sizes)
+
+
+# ---------------------------------------------------------------------------
+# Monetization: real Telegram Payments flow (send_invoice / pre_checkout_query
+# / successful_payment), once YOOKASSA_PROVIDER_TOKEN is configured.
+# ---------------------------------------------------------------------------
+
+def test_buy_tapped_without_provider_token_shows_coming_soon(monkeypatch):
+    """No YOOKASSA_PROVIDER_TOKEN configured -> the pre-payments fallback,
+    never a raw exception or a broken invoice call."""
+    monkeypatch.setattr(handlers.bot_config, "YOOKASSA_PROVIDER_TOKEN", None)
+    user_id = 555001
+    callback = _make_callback(user_id, CB_BUY_FULL_REPORT)
+    callback.bot.send_invoice = AsyncMock()
+
+    asyncio.run(handlers.cb_buy_full_report(callback))
+
+    callback.bot.send_invoice.assert_not_called()
+    callback.message.answer.assert_awaited_once_with(handlers.PAYMENTS_COMING_SOON_TEXT)
+
+
+def test_buy_tapped_with_provider_token_sends_real_invoice(monkeypatch):
+    """With a token configured, tapping Buy must send an actual Telegram
+    Payments invoice -- RUB, the price in kopecks (Telegram Payments amounts
+    are always in the currency's smallest unit), and a payload that encodes
+    the buyer's own user_id (see _INVOICE_PAYLOAD_PREFIX)."""
+    fake_token = "000000000:TEST:fake"  # never a real provider token in test source
+    monkeypatch.setattr(handlers.bot_config, "YOOKASSA_PROVIDER_TOKEN", fake_token)
+    user_id = 555002
+    callback = _make_callback(user_id, CB_BUY_FULL_REPORT)
+    callback.bot.send_invoice = AsyncMock()
+
+    asyncio.run(handlers.cb_buy_full_report(callback))
+
+    callback.message.answer.assert_not_called()
+    callback.bot.send_invoice.assert_awaited_once()
+    kwargs = callback.bot.send_invoice.call_args.kwargs
+    assert kwargs["provider_token"] == fake_token
+    assert kwargs["currency"] == "RUB"
+    assert kwargs["payload"] == f"{handlers._INVOICE_PAYLOAD_PREFIX}{user_id}"
+    assert len(kwargs["prices"]) == 1
+    assert kwargs["prices"][0].amount == PRICE_FULL_REPORT_RUB * 100
+
+
+def test_pre_checkout_query_confirms_well_formed_payload():
+    pre_checkout_query = MagicMock()
+    pre_checkout_query.from_user.id = 555003
+    pre_checkout_query.invoice_payload = f"{handlers._INVOICE_PAYLOAD_PREFIX}555003"
+    pre_checkout_query.answer = AsyncMock()
+
+    asyncio.run(handlers.process_pre_checkout_query(pre_checkout_query))
+
+    pre_checkout_query.answer.assert_awaited_once_with(ok=True, error_message=None)
+
+
+def test_pre_checkout_query_rejects_malformed_payload():
+    """A payload that doesn't match this bot's own format is refused rather
+    than trusted blindly -- e.g. a forged/stale callback from a different
+    product or a bug elsewhere, never silently accepted."""
+    pre_checkout_query = MagicMock()
+    pre_checkout_query.from_user.id = 555004
+    pre_checkout_query.invoice_payload = "something_else:555004"
+    pre_checkout_query.answer = AsyncMock()
+
+    asyncio.run(handlers.process_pre_checkout_query(pre_checkout_query))
+
+    pre_checkout_query.answer.assert_awaited_once()
+    assert pre_checkout_query.answer.call_args.kwargs["ok"] is False
+
+
+def test_successful_payment_sends_html_report_from_pending_purchase(pending_purchases):
+    """The core paid path: a confirmed payment must retrieve the SAME
+    AnalysisResult _finalize stashed right after the free preview and turn
+    it into a real HTML document -- not re-run analysis, not send an empty
+    placeholder."""
+    user_id = 555005
+    result = _fake_result(front_ok=True, embedded=True)
+    pending_purchases.put(user_id, result)
+
+    message = _make_message(user_id)
+    message.successful_payment = MagicMock()
+    message.successful_payment.invoice_payload = f"{handlers._INVOICE_PAYLOAD_PREFIX}{user_id}"
+    message.successful_payment.total_amount = PRICE_FULL_REPORT_RUB * 100
+    message.successful_payment.currency = "RUB"
+    message.successful_payment.provider_payment_charge_id = "fake_charge_id"
+
+    asyncio.run(handlers.cb_successful_payment(message, pending_purchases))
+
+    assert message.answer_document.await_count == 1
+    assert message.answer_document.call_args_list[0].kwargs.get("caption") == handlers.HTML_REPORT_CAPTION
+    # consumed, not left around for a second delivery
+    assert pending_purchases.pop_if_valid(user_id) is None
+
+
+def test_successful_payment_with_expired_pending_purchase_asks_for_new_photo(pending_purchases):
+    """TTL expired (or the user never had a pending purchase at all, e.g. a
+    stale invoice) -- the payment is real and already charged, so this must
+    never crash or silently produce a broken report; it asks for a fresh
+    photo instead."""
+    user_id = 555006
+    message = _make_message(user_id)
+    message.successful_payment = MagicMock()
+    message.successful_payment.invoice_payload = f"{handlers._INVOICE_PAYLOAD_PREFIX}{user_id}"
+    message.successful_payment.total_amount = PRICE_FULL_REPORT_RUB * 100
+    message.successful_payment.currency = "RUB"
+    message.successful_payment.provider_payment_charge_id = "fake_charge_id"
+
+    asyncio.run(handlers.cb_successful_payment(message, pending_purchases))
+
+    assert message.answer_document.await_count == 0
+    answer_texts = [call.args[0] for call in message.answer.call_args_list]
+    assert handlers.PENDING_PURCHASE_EXPIRED_TEXT in answer_texts

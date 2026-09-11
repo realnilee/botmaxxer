@@ -24,11 +24,11 @@ MENU_HELP_TEXT = "❓ Помощь"
 MENU_SHOP_TEXT = "💳 Магазин"
 
 # Monetization: single paid product for now (the full HTML report -- see
-# CB_BUY_FULL_REPORT below and handlers.py's /shop screen). A plain int
-# constant, not yet wired to a real payment provider (see
-# handlers.py::cb_buy_full_report's docstring) -- reused verbatim for the
-# free-preview upsell text, the /shop screen, and eventually send_invoice's
-# amount once a ЮKassa provider token is issued.
+# CB_BUY_FULL_REPORT below and handlers.py's /shop screen). Reused verbatim
+# for the free-preview upsell text, the /shop screen, AND
+# handlers.py::cb_buy_full_report's send_invoice call (amount is this value
+# * 100, Telegram Payments prices are always in the currency's smallest
+# unit -- kopecks for RUB).
 PRICE_FULL_REPORT_RUB = 150
 
 CB_BUY_FULL_REPORT = "buy:full_report"

@@ -20,6 +20,18 @@ load_dotenv()
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 
+# Monetization: the Telegram Payments provider token for ЮKassa, issued by
+# BotFather (/mybots -> Payments -> ЮKassa) AFTER Telegram approves the
+# payment-provider verification screenshots (see telegram_bot/handlers.py's
+# SHOP_SCREEN_TEXT/_send_shop_screen) -- NOT the ЮKassa API secret key
+# (that "live_..." key lives in the ЮKassa dashboard and is only used if a
+# bot integrates directly against ЮKassa's own API instead of Telegram's
+# built-in send_invoice/pre_checkout_query/successful_payment flow, which is
+# what this bot actually uses). Optional: with this unset, cb_buy_full_report
+# falls back to PAYMENTS_COMING_SOON_TEXT instead of raising, so the rest of
+# the bot (analysis, history, /shop) keeps working before/without a token.
+YOOKASSA_PROVIDER_TOKEN = os.environ.get("YOOKASSA_PROVIDER_TOKEN")
+
 # Phase 12: single configurable path for the analysis-history SQLite file --
 # not a secret, so a sensible default ships in .env.example itself (unlike
 # TELEGRAM_BOT_TOKEN, which is always blank there). Relative paths resolve
