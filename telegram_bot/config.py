@@ -24,13 +24,30 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 # BotFather (/mybots -> Payments -> ЮKassa) AFTER Telegram approves the
 # payment-provider verification screenshots (see telegram_bot/handlers.py's
 # SHOP_SCREEN_TEXT/_send_shop_screen) -- NOT the ЮKassa API secret key
-# (that "live_..." key lives in the ЮKassa dashboard and is only used if a
-# bot integrates directly against ЮKassa's own API instead of Telegram's
-# built-in send_invoice/pre_checkout_query/successful_payment flow, which is
-# what this bot actually uses). Optional: with this unset, cb_buy_full_report
-# falls back to PAYMENTS_COMING_SOON_TEXT instead of raising, so the rest of
-# the bot (analysis, history, /shop) keeps working before/without a token.
+# below. Currently UNUSED by cb_buy_full_report (see YOOKASSA_SHOP_ID's
+# docstring for why the bot switched to direct ЮKassa API integration
+# instead) -- kept defined/read so it can come back if Telegram's built-in
+# Payments flow becomes viable again, without re-adding the env var.
 YOOKASSA_PROVIDER_TOKEN = os.environ.get("YOOKASSA_PROVIDER_TOKEN")
+
+# Direct ЮKassa API integration (api.yookassa.ru), NOT Telegram's built-in
+# Payments API -- see telegram_bot/yookassa_client.py. Both required
+# together: YOOKASSA_SHOP_ID (the numeric merchant id shown in the ЮKassa
+# dashboard under Настройки/Магазины) and YOOKASSA_SECRET_KEY (Настройки ->
+# Интеграция -> Ключи API, the "live_..."/"test_..." string -- this is the
+# key from the ЮKassa dashboard itself, distinct from a Telegram BotFather
+# provider token). HTTP Basic Auth uses shop_id as the username and the
+# secret key as the password (see yookassa_client.py).
+#
+# Switched to this from Telegram's built-in send_invoice/pre_checkout_query/
+# successful_payment flow (kept above, unused) because that flow returned
+# "Вы не можете принимать платежи с карт. Обратитесь к менеджеру" for every
+# card entered, and this direct-API path surfaces ЮKassa's own error
+# response/payment status instead of an opaque Telegram Payments sheet --
+# easier to diagnose whether the merchant account itself is still pending
+# activation vs. a real integration bug.
+YOOKASSA_SHOP_ID = os.environ.get("YOOKASSA_SHOP_ID")
+YOOKASSA_SECRET_KEY = os.environ.get("YOOKASSA_SECRET_KEY")
 
 # Phase 12: single configurable path for the analysis-history SQLite file --
 # not a secret, so a sensible default ships in .env.example itself (unlike

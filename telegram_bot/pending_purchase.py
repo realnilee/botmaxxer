@@ -49,6 +49,20 @@ class PendingPurchaseStore:
             return None
         return result
 
+    def peek(self, user_id: int) -> Optional["AnalysisResult"]:
+        """Same freshness check as pop_if_valid, but does NOT remove the
+        entry -- used by cb_buy_full_report to confirm there's something to
+        sell BEFORE creating a real ЮKassa payment (charging a card for a
+        report that's about to turn out to be gone would be worse than not
+        offering to pay at all)."""
+        entry = self._entries.get(user_id)
+        if entry is None:
+            return None
+        result, expires_at = entry
+        if datetime.now() >= expires_at:
+            return None
+        return result
+
     def _purge_expired(self) -> None:
         now = datetime.now()
         expired = [user_id for user_id, (_result, expires_at) in self._entries.items() if now >= expires_at]

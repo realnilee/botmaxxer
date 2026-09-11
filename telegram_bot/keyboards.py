@@ -235,6 +235,16 @@ def shop_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
+def payment_link_keyboard(confirmation_url: str) -> InlineKeyboardMarkup:
+    """Shown right after cb_buy_full_report creates a real ЮKassa payment
+    (direct API integration, see telegram_bot/yookassa_client.py) -- a URL
+    button (not a Pay button, which only exists for Telegram's own
+    send_invoice flow) to ЮKassa's own hosted checkout page."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💳 Перейти к оплате", url=confirmation_url)],
+    ])
+
+
 def history_list_keyboard(records: "list[AnalysisRecord]", *, page: int, total_pages: int, total: int) -> InlineKeyboardMarkup:
     """One row per analysis (open + delete side by side, numbered to match
     the message text's own 1./2./3. listing) plus a back/forward

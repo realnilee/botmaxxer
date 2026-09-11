@@ -17,9 +17,9 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from aiogram import F, Router
+from aiogram import Bot, F, Router
 from aiogram.filters import Command, CommandStart
-from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardMarkup, LabeledPrice, Message, PreCheckoutQuery
+from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardMarkup, Message
 
 from cv_pipeline.landmarks import FaceLandmarkExtractor
 from cv_pipeline.presentation_types import AnalysisResult, PhotoMetadata
@@ -58,6 +58,7 @@ from telegram_bot.keyboards import (
     history_entry_keyboard,
     history_list_keyboard,
     main_menu_keyboard,
+    payment_link_keyboard,
     rejection_keyboard,
     resume_keyboard,
     sex_selection_keyboard,
@@ -65,7 +66,8 @@ from telegram_bot.keyboards import (
     start_keyboard,
     waiting_for_profile_keyboard,
 )
-from telegram_bot.pending_purchase import PendingPurchaseStore
+from telegram_bot import yookassa_client
+from telegram_bot.pending_purchase import PENDING_PURCHASE_TTL, PendingPurchaseStore
 from telegram_bot.ratelimit import RateLimiter
 from telegram_bot.services import (
     HISTORY_PAGE_SIZE,
@@ -351,28 +353,28 @@ SHOP_SCREEN_TEXT = (
     f"Полный HTML-отчёт — {PRICE_FULL_REPORT_RUB}₽"
 )
 
-# Shown when YOOKASSA_PROVIDER_TOKEN is unset (see telegram_bot/config.py) --
-# lets the rest of the bot (analysis, /shop, the free preview) keep working
-# before a provider token exists or if it's ever unset again.
+# Shown when YOOKASSA_SHOP_ID/YOOKASSA_SECRET_KEY are unset (see
+# telegram_bot/config.py) -- lets the rest of the bot (analysis, /shop, the
+# free preview) keep working before those are configured or if they're ever
+# unset again.
 PAYMENTS_COMING_SOON_TEXT = (
     "Оплата картой скоро будет доступна — сейчас мы подключаем платёжную "
     "систему. Загляните позже 🙏"
 )
 
-# invoice payload format: "full_report:<telegram_user_id>" -- not shown to
-# the buyer (Bot API docs: "This will not be displayed to the user, use it
-# for your internal processes"), used only as a sanity check in
-# pre_checkout_query/successful_payment that the payload actually belongs to
-# the user completing checkout (Telegram already scopes pre_checkout_query/
-# successful_payment to the right chat, this is defense in depth, not the
-# only check).
-_INVOICE_PAYLOAD_PREFIX = "full_report:"
-
 PENDING_PURCHASE_EXPIRED_TEXT = (
     "Не нашёл свежий анализ для оплаты — пришли фото ещё раз, чтобы получить "
     "результат и купить полный разбор."
 )
-PAYMENT_SUCCESS_TEXT = "✅ Оплата получена! Готовлю полный отчёт..."
+PAYMENT_LINK_TEXT = "Ссылка на оплату готова — после оплаты отчёт придёт сюда автоматически."
+PAYMENT_CREATION_FAILED_TEXT = "Не удалось создать платёж. Попробуй ещё раз через пару минут."
+
+# _poll_payment_and_deliver has no webhook to react to instantly (this bot
+# only does Telegram long polling, no HTTP server -- see
+# yookassa_client.py's module docstring) -- 5s balances "notice a real
+# payment reasonably fast" against hammering ЮKassa's API for a payment
+# that, realistically, takes at least the time to type in a card number.
+_PAYMENT_POLL_INTERVAL_SECONDS = 5.0
 
 # Phase 15: a forged, hand-crafted, or stale (pre-restart) callback_data
 # string is never trusted to parse cleanly -- see _parse_callback_int/
@@ -763,93 +765,104 @@ async def cb_start_analysis(callback: CallbackQuery, sessions: SessionManager, d
 
 
 @router.callback_query(F.data == CB_BUY_FULL_REPORT)
-async def cb_buy_full_report(callback: CallbackQuery) -> None:
+async def cb_buy_full_report(callback: CallbackQuery, pending_purchases: PendingPurchaseStore) -> None:
     """Monetization: tapping Buy (from BOTH the free-preview keyboard and
     the /shop keyboard -- same callback_data, see
-    keyboards.free_preview_keyboard/shop_keyboard) sends a real Telegram
-    Payments invoice once YOOKASSA_PROVIDER_TOKEN is set (BotFather ->
-    /mybots -> Payments -> ЮKassa, issued after Telegram reviews
-    screenshots of exactly this button + the /shop screen, see
-    SHOP_SCREEN_TEXT/_send_shop_screen). With no token configured, falls
-    back to PAYMENTS_COMING_SOON_TEXT so the rest of the bot keeps working.
+    keyboards.free_preview_keyboard/shop_keyboard) creates a real ЮKassa
+    payment via direct API integration (telegram_bot/yookassa_client.py)
+    once YOOKASSA_SHOP_ID/YOOKASSA_SECRET_KEY are set. With either unset,
+    falls back to PAYMENTS_COMING_SOON_TEXT so the rest of the bot keeps
+    working.
 
-    The invoice payload only ENCODES the buyer's user_id (see
-    _INVOICE_PAYLOAD_PREFIX) -- it does not carry the AnalysisResult itself
-    (Telegram's payload is capped at 128 bytes, nowhere near enough for an
-    embedded photo). The actual result is fetched from `pending_purchases`
-    by user_id once payment is confirmed, see cb_successful_payment."""
+    Direct API integration, NOT Telegram's built-in send_invoice -- see
+    telegram_bot/config.py's YOOKASSA_SHOP_ID docstring for why (Telegram
+    Payments returned an opaque "contact your manager" card-payment error
+    for every card, direct API surfaces ЮKassa's own status/error instead).
+    The buyer pays on ЮKassa's own hosted page (confirmation.type=redirect)
+    and is redirected back to the bot afterward; since this bot has no HTTP
+    server to receive ЮKassa's webhook, confirmation is done by polling
+    (see _poll_payment_and_deliver) rather than a webhook receiver."""
     await callback.answer()
     user_id = callback.from_user.id
-    if not bot_config.YOOKASSA_PROVIDER_TOKEN:
+    if not bot_config.YOOKASSA_SHOP_ID or not bot_config.YOOKASSA_SECRET_KEY:
         logger.info("user_id=%s event=buy_tapped_payments_not_yet_live", user_id)
         await callback.message.answer(PAYMENTS_COMING_SOON_TEXT)
         return
-    logger.info("user_id=%s event=invoice_sent", user_id)
-    await callback.bot.send_invoice(
-        chat_id=callback.message.chat.id,
-        title="Полный разбор внешности",
-        description="Подробные метрики лица, аннотации на твоём фото и персональные рекомендации.",
-        payload=f"{_INVOICE_PAYLOAD_PREFIX}{user_id}",
-        provider_token=bot_config.YOOKASSA_PROVIDER_TOKEN,
-        currency="RUB",
-        prices=[LabeledPrice(label="Полный HTML-отчёт", amount=PRICE_FULL_REPORT_RUB * 100)],
-    )
 
-
-@router.pre_checkout_query()
-async def process_pre_checkout_query(pre_checkout_query: PreCheckoutQuery) -> None:
-    """Telegram requires an answer within 10 seconds of every
-    pre_checkout_query or the payment is auto-cancelled (Bot API docs) --
-    this bot has nothing further to validate at this stage (no stock/
-    shipping/quantity concerns for a digital report) beyond the payload
-    shape itself, so it always confirms ok=True for a well-formed payload.
-    The actual "do we still have this user's analysis" check happens AFTER
-    payment, in cb_successful_payment (a stale/expired pending purchase is
-    not a reason to block the PAYMENT -- ЮKassa has already been asked to
-    charge the card by the time this fires; the report is what may need
-    re-requesting, not the money)."""
-    ok = pre_checkout_query.invoice_payload.startswith(_INVOICE_PAYLOAD_PREFIX)
-    if not ok:
-        logger.warning("user_id=%s event=pre_checkout_rejected payload=%r", pre_checkout_query.from_user.id, pre_checkout_query.invoice_payload)
-    await pre_checkout_query.answer(ok=ok, error_message="Не удалось обработать заказ, попробуйте снова." if not ok else None)
-
-
-@router.message(F.successful_payment)
-async def cb_successful_payment(message: Message, pending_purchases: PendingPurchaseStore) -> None:
-    """Fires after ЮKassa has actually charged the buyer's card -- Telegram
-    guarantees this only after a matching pre_checkout_query was answered
-    ok=True. Looks up the AnalysisResult produced right after the free
-    preview (see _finalize's pending_purchases.put call) and sends the paid
-    HTML report; a miss (TTL expired, or this payload's user_id doesn't
-    match who's paying -- see _INVOICE_PAYLOAD_PREFIX) means asking for a
-    fresh photo rather than silently producing a broken/empty report. The
-    money has already moved either way -- this only affects report
-    delivery, never charges twice or refunds automatically (manual refund
-    via ЮKassa's own dashboard if that ever comes up)."""
-    payment = message.successful_payment
-    user_id = message.from_user.id
-    payload_user_id = payment.invoice_payload.removeprefix(_INVOICE_PAYLOAD_PREFIX)
-    if payload_user_id != str(user_id):
-        logger.warning("user_id=%s event=successful_payment_payload_mismatch payload=%r", user_id, payment.invoice_payload)
-
-    logger.info(
-        "user_id=%s event=payment_confirmed amount=%s currency=%s charge_id=%s",
-        user_id, payment.total_amount, payment.currency, payment.provider_payment_charge_id,
-    )
-    await message.answer(PAYMENT_SUCCESS_TEXT)
-
-    result = pending_purchases.pop_if_valid(user_id)
-    if result is None:
-        logger.info("user_id=%s event=pending_purchase_missing_after_payment", user_id)
-        await message.answer(PENDING_PURCHASE_EXPIRED_TEXT)
+    if pending_purchases.peek(user_id) is None:
+        logger.info("user_id=%s event=buy_tapped_no_pending_analysis", user_id)
+        await callback.message.answer(PENDING_PURCHASE_EXPIRED_TEXT)
         return
 
+    bot_user = await callback.bot.get_me()
+    return_url = f"https://t.me/{bot_user.username}"
     try:
-        await _send_html_report(message, result)
-        logger.info("user_id=%s event=paid_report_sent", user_id)
-    except Exception:
-        logger.exception("user_id=%s event=paid_report_failed", user_id)
-        await message.answer(REPORT_ERROR_TEXT)
+        payment = await yookassa_client.create_payment(
+            shop_id=bot_config.YOOKASSA_SHOP_ID,
+            secret_key=bot_config.YOOKASSA_SECRET_KEY,
+            amount_rub=PRICE_FULL_REPORT_RUB,
+            description="Полный разбор внешности — Botmaxxer",
+            return_url=return_url,
+        )
+    except yookassa_client.YooKassaError:
+        logger.exception("user_id=%s event=payment_creation_failed", user_id)
+        await callback.message.answer(PAYMENT_CREATION_FAILED_TEXT)
+        return
+
+    if payment.confirmation_url is None:
+        logger.error("user_id=%s event=payment_missing_confirmation_url payment_id=%s", user_id, payment.payment_id)
+        await callback.message.answer(PAYMENT_CREATION_FAILED_TEXT)
+        return
+
+    logger.info("user_id=%s event=payment_created payment_id=%s", user_id, payment.payment_id)
+    await callback.message.answer(
+        PAYMENT_LINK_TEXT, reply_markup=payment_link_keyboard(payment.confirmation_url),
+    )
+    asyncio.create_task(_poll_payment_and_deliver(callback.bot, user_id, payment.payment_id, pending_purchases))
+
+
+async def _poll_payment_and_deliver(
+    bot: Bot, user_id: int, payment_id: str, pending_purchases: PendingPurchaseStore,
+) -> None:
+    """Background task started right after a payment is created -- this bot
+    has no HTTP server to receive ЮKassa's webhook, so confirmation is done
+    by polling GET /payments/{id} instead (see yookassa_client.py's module
+    docstring). Bounded by PENDING_PURCHASE_TTL (the same window the
+    AnalysisResult itself is held for -- polling past that point would find
+    a succeeded payment with nothing left to deliver, worse than stopping)
+    at a fixed interval; a real success delivers the report immediately
+    instead of waiting for the next tick to notice."""
+    deadline = asyncio.get_running_loop().time() + PENDING_PURCHASE_TTL.total_seconds()
+    while asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(_PAYMENT_POLL_INTERVAL_SECONDS)
+        try:
+            status = await yookassa_client.get_payment_status(
+                shop_id=bot_config.YOOKASSA_SHOP_ID, secret_key=bot_config.YOOKASSA_SECRET_KEY, payment_id=payment_id,
+            )
+        except yookassa_client.YooKassaError:
+            logger.exception("user_id=%s event=payment_status_check_failed payment_id=%s", user_id, payment_id)
+            continue
+
+        if status == "succeeded":
+            logger.info("user_id=%s event=payment_confirmed payment_id=%s", user_id, payment_id)
+            result = pending_purchases.pop_if_valid(user_id)
+            if result is None:
+                logger.info("user_id=%s event=pending_purchase_missing_after_payment payment_id=%s", user_id, payment_id)
+                await bot.send_message(user_id, PENDING_PURCHASE_EXPIRED_TEXT)
+                return
+            try:
+                await _deliver_html_report_by_user_id(bot, user_id, result)
+                logger.info("user_id=%s event=paid_report_sent payment_id=%s", user_id, payment_id)
+            except Exception:
+                logger.exception("user_id=%s event=paid_report_failed payment_id=%s", user_id, payment_id)
+                await bot.send_message(user_id, REPORT_ERROR_TEXT)
+            return
+
+        if status == "canceled":
+            logger.info("user_id=%s event=payment_canceled payment_id=%s", user_id, payment_id)
+            return
+
+    logger.info("user_id=%s event=payment_poll_timed_out payment_id=%s", user_id, payment_id)
 
 
 async def _send_photo_instructions(chat: Message, user_id: int) -> None:
@@ -1620,6 +1633,18 @@ async def _send_html_report(chat: Message, result: AnalysisResult) -> None:
         html_path = Path(tmp_dir) / "report.html"
         await render_html(result, html_path)
         await chat.answer_document(FSInputFile(html_path), caption=HTML_REPORT_CAPTION)
+
+
+async def _deliver_html_report_by_user_id(bot: Bot, user_id: int, result: AnalysisResult) -> None:
+    """Same rendering/cleanup as _send_html_report, for callers that only
+    have a bare user_id and a Bot instance -- no Message/CallbackQuery to
+    call .answer_document on -- e.g. _poll_payment_and_deliver, which runs
+    in a background asyncio task well after the callback that started it
+    has already returned."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+        html_path = Path(tmp_dir) / "report.html"
+        await render_html(result, html_path)
+        await bot.send_document(user_id, FSInputFile(html_path), caption=HTML_REPORT_CAPTION)
 
 
 async def _send_recommendations_summary(chat: Message, result: AnalysisResult, recommendations: RecommendationResult) -> None:
