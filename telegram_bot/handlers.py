@@ -784,6 +784,26 @@ async def cb_buy_full_report(callback: CallbackQuery, pending_purchases: Pending
     (see _poll_payment_and_deliver) rather than a webhook receiver."""
     await callback.answer()
     user_id = callback.from_user.id
+
+    # Content-marketing bypass: whitelisted admin IDs (ADMIN_USER_IDS in
+    # .env) get the exact same HTML report a paying customer would, with no
+    # ЮKassa payment created at all -- lets the operator generate real
+    # report screenshots/videos for ads without paying themselves each time.
+    # Checked first so it works regardless of whether ЮKassa is configured.
+    if user_id in bot_config.ADMIN_USER_IDS:
+        result = pending_purchases.pop_if_valid(user_id)
+        if result is None:
+            logger.info("user_id=%s event=admin_bypass_no_pending_analysis", user_id)
+            await callback.message.answer(PENDING_PURCHASE_EXPIRED_TEXT)
+            return
+        try:
+            await _deliver_html_report_by_user_id(callback.bot, user_id, result)
+            logger.info("user_id=%s event=admin_free_report_delivered", user_id)
+        except Exception:
+            logger.exception("user_id=%s event=admin_free_report_failed", user_id)
+            await callback.message.answer(REPORT_ERROR_TEXT)
+        return
+
     if not bot_config.YOOKASSA_SHOP_ID or not bot_config.YOOKASSA_SECRET_KEY:
         logger.info("user_id=%s event=buy_tapped_payments_not_yet_live", user_id)
         await callback.message.answer(PAYMENTS_COMING_SOON_TEXT)

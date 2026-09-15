@@ -55,6 +55,17 @@ YOOKASSA_SECRET_KEY = os.environ.get("YOOKASSA_SECRET_KEY")
 # against the current working directory the bot is started from.
 DATABASE_PATH = Path(os.environ.get("DATABASE_PATH", "data/analyses.sqlite3"))
 
+# Comma-separated Telegram numeric user IDs (e.g. "111111,222222") that skip
+# payment entirely and get the full HTML report for free -- for the bot
+# owner/operator to generate content-marketing material (TikTok/VK/etc.
+# videos showing the real paid report) without paying themselves on every
+# run. See telegram_bot/handlers.py::cb_buy_full_report. Get your own numeric
+# ID from @userinfobot on Telegram. Empty by default -- no one bypasses
+# payment unless explicitly listed here.
+ADMIN_USER_IDS = {
+    int(raw_id) for raw_id in os.environ.get("ADMIN_USER_IDS", "").split(",") if raw_id.strip()
+}
+
 
 def require_token() -> str:
     if not TELEGRAM_BOT_TOKEN:
