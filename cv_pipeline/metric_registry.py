@@ -157,8 +157,15 @@ def score_facial_thirds(value_ratio: float) -> float:
 
 def score_eye_spacing_ratio(value_ratio: float) -> float:
     """Popular target ~1.0 ('one eye width apart'), cited range 0.93-1.04
-    on looksmax.org -- see REF_EYE_SPACING_RATIO."""
-    return band_score(value_ratio, low=0.93, high=1.04, falloff=0.20)
+    on looksmax.org -- see REF_EYE_SPACING_RATIO. falloff widened from the
+    original 0.20 to 0.45: with the tighter falloff, two real photos
+    (measured 1.219 and 1.270 via this exact landmark-distance formula)
+    both landed at or near a hard 0 despite being a plausible, unremarkable
+    amount above the popular "ideal" -- the original falloff made this
+    metric near-binary for real photos instead of a gradient. Widening it
+    keeps the same target center but spreads real-world values across a
+    meaningful range instead of collapsing most of them to 0."""
+    return band_score(value_ratio, low=0.93, high=1.04, falloff=0.45)
 
 
 def score_jaw_to_face_width_ratio(value_ratio: float) -> float:
@@ -179,11 +186,18 @@ def score_lip_ratio(value_ratio: float) -> float:
 
 
 def score_midface_ratio(value_ratio: float) -> float:
-    """Popular target 0.9-1.1 (the single most frequently named ratio by
-    that exact name in looksmax.org content, but with no single-number
-    consensus across threads -- 0.95-1, 1.1:1, 0.93-1.01 all cited) -- see
-    REF_MIDFACE_RATIO."""
-    return band_score(value_ratio, low=0.9, high=1.1, falloff=0.2)
+    """Recalibrated band -- see REF_MIDFACE_RATIO's notes for the full
+    reasoning. The original 0.9-1.1 band was borrowed from looksmax.org
+    threads that mostly measure a DIFFERENT pair of points (interpupillary
+    distance / pupil-to-lip height); this metric's own formula (bizygomatic
+    cheekbone width / brow-to-subnasale height, see _raw_midface_ratio)
+    structurally produces ~1.8-2.2 for essentially any real adult face
+    (standard Farkas anthropometric norms: ~130-145mm cheekbone width over
+    ~55-70mm brow-to-nose-base height), so the old band silently scored
+    ~0/100 for almost everyone -- confirmed on two real photos (1.879,
+    1.971), both nowhere near 0.9-1.1. Recentered on this formula's actual
+    realistic output range instead."""
+    return band_score(value_ratio, low=1.9, high=2.2, falloff=0.4)
 
 
 def score_nose_mouth_width_ratio(value_ratio: float) -> float:
@@ -595,13 +609,17 @@ REF_FACIAL_THIRDS = ReferenceRange(
     "scientific) -- evidence_tier stays 'folklore', weight stays the modest EVIDENCE_WEIGHTS['folklore']=0.15.",
 )
 REF_EYE_SPACING_RATIO = ReferenceRange(
-    low=0.93, high=1.04, falloff=0.20, reference_type="psl_convention",
+    low=0.93, high=1.04, falloff=0.45, reference_type="psl_convention",
     unit="ratio (intercanthal gap / average eye width)",
     source="'One eye width apart' -- the most widely cited popular eye-spacing rule, repeated across looksmax.org "
     "threads and general beauty content; specific range 0.93-1.04 cited on looksmax.org measuring guides. No "
     "peer-reviewed attractiveness study found for this exact ratio.",
     calibration_status="product_heuristic",
-    notes="Phase 29: included in scoring per explicit product instruction, folklore tier/weight unchanged.",
+    notes="Phase 29: included in scoring per explicit product instruction, folklore tier/weight unchanged. "
+    "Recalibration fix: falloff widened 0.20 -> 0.45 after two real photos (1.219, 1.270 via this exact "
+    "landmark-distance formula) both scored near 0 despite being an unremarkable amount above the popular "
+    "'ideal' -- the tight falloff made this metric near-binary in practice instead of a gradient. Target "
+    "center (0.93-1.04) unchanged, only the falloff's forgiveness widened.",
 )
 REF_JAW_TO_FACE_WIDTH_RATIO = ReferenceRange(
     low=0.75, high=0.90, falloff=0.15, reference_type="psl_convention", unit="ratio (jaw width / cheekbone width)",
@@ -626,16 +644,23 @@ REF_LIP_RATIO = ReferenceRange(
     "unchanged, and the contradiction stays documented here rather than hidden.",
 )
 REF_MIDFACE_RATIO = ReferenceRange(
-    low=0.9, high=1.1, falloff=0.2, reference_type="psl_convention",
+    low=1.9, high=2.2, falloff=0.4, reference_type="psl_convention",
     unit="ratio (cheekbone width / brow-to-subnasale height)",
     source="'Midface ratio' is one of the most frequently named specific metrics in looksmax.org content by that "
     "exact term, but the community has NO single consensus number: threads variously cite 0.95-1, 1.1:1, and "
-    "0.93-1.01, often measured with different landmark points (interpupillary distance / pupil-to-lip height) than "
-    "this metric's bizygomatic-width/brow-to-subnasale definition. This range is the rough overlap of the cited "
-    "values, not a single authoritative source.",
+    "0.93-1.01 -- ALL measured via a DIFFERENT landmark pair (interpupillary distance / pupil-to-lip height) than "
+    "this metric's own bizygomatic-width/brow-to-subnasale definition. The originally shipped 0.9-1.1 band "
+    "directly copied those numbers without reconciling the landmark mismatch, so it scored ~0/100 for nearly "
+    "every real face: this formula structurally outputs ~1.8-2.2 for any typical adult (standard Farkas "
+    "anthropometric norms, ~130-145mm bizygomatic width over ~55-70mm brow-to-subnasale height), confirmed on "
+    "two real photos (1.879, 1.971). Recalibrated onto this formula's own realistic output range instead of the "
+    "community's differently-defined convention.",
     calibration_status="product_heuristic",
-    notes="Phase 29: included in scoring per explicit product instruction, folklore tier/weight unchanged. The "
-    "landmark-definition mismatch with community usage is a known limitation, not silently glossed over.",
+    notes="Phase 29: included in scoring per explicit product instruction, folklore tier/weight unchanged. "
+    "Recalibration fix: band moved from 0.9-1.1 to 1.9-2.2 (falloff 0.2 -> 0.4) to match this formula's actual "
+    "output range -- see source note. Still a heuristic center (n=2 real photos, not a real calibration "
+    "dataset), not a claim of scientific validation; revisit as more real photos accumulate, same caveat "
+    "REF_GOLDEN_RATIO_FACE's n=16 note already models.",
 )
 REF_NOSE_MOUTH_WIDTH_RATIO = ReferenceRange(
     low=1.4, high=1.6, falloff=0.2, reference_type="psl_convention", unit="ratio (mouth width / nose width)",
