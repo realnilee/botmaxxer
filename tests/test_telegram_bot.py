@@ -42,6 +42,17 @@ from telegram_bot.states import UserState
 from tests._presentation_fixtures import empty_result
 
 
+@pytest.fixture(autouse=True)
+def _reset_bot_username_cache():
+    """handlers._get_bot_username caches the bot's @username module-wide
+    (a legitimate one-time optimization in production, where a process only
+    ever has one bot token) -- reset it between tests so one test's mocked
+    username can never leak into another's assertions."""
+    handlers._bot_username_cache = None
+    yield
+    handlers._bot_username_cache = None
+
+
 def _give_consent(db_path: Path, user_id: int) -> None:
     """Pre-launch privacy requirement: a fresh session now starts at
     WAITING_FOR_CONSENT, not WAITING_FOR_SEX (see session.py's Session.state
@@ -99,6 +110,10 @@ def _make_message(user_id: int, *, photo_bytes: Optional[bytes] = None, text: Op
     message = MagicMock()
     message.from_user.id = user_id
     message.text = text
+    # _finalize's free-preview card needs the bot's own @username (see
+    # handlers._get_bot_username) -- same fake get_me() shape the payment
+    # tests already use for callback.bot.get_me.
+    message.bot.get_me = AsyncMock(return_value=MagicMock(username="FaceMetricss_bot"))
     if photo_bytes is not None:
         photo_size = MagicMock()
         photo_size.file_id = "fake_file_id"
@@ -952,8 +967,11 @@ def test_pending_purchase_receives_the_analysis_result(sessions, extractor_lock,
 
 def test_html_report_is_free_no_longer_auto_sent(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     """Monetization: the full HTML report is now the paid product -- a
-    fresh analysis sends the free text preview (with a Buy button) and NO
-    document, unlike the old Phase 20 behavior this test used to guard."""
+    fresh analysis sends the free preview CARD (image, with a Buy button)
+    and NO document, unlike the old Phase 20 behavior this test used to
+    guard. See telegram_bot.preview_card -- the card itself is a branded
+    PNG, not text, so what used to be the free-preview MESSAGE is now that
+    image's caption."""
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=_fake_result(front_ok=True, profile_ok=True)))
     monkeypatch.setattr(handlers, "render_html", AsyncMock(side_effect=lambda result, path: path))
 
@@ -966,9 +984,9 @@ def test_html_report_is_free_no_longer_auto_sent(sessions, extractor_lock, db_pa
     asyncio.run(handlers.handle_photo(message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases))
 
     assert message.answer_document.await_count == 0
-    answer_texts = [call.args[0] for call in message.answer.call_args_list]
-    preview_texts = [t for t in answer_texts if t.startswith(handlers.FREE_PREVIEW_HEADER)]
-    assert len(preview_texts) == 1
+    assert message.answer_photo.await_count == 1
+    caption = message.answer_photo.call_args.kwargs["caption"]
+    assert caption.startswith(handlers.FREE_PREVIEW_HEADER)
 
 
 def test_progress_message_moves_through_expected_states(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
@@ -1470,10 +1488,10 @@ def test_full_telegram_conversation_start_to_html(tmp_path, db_path, pending_pur
         asyncio.run(handlers.handle_photo(m2, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path, pending_purchases=pending_purchases))
 
         assert sessions.get(user_id) is None  # cleared
-        # no document sent for free -- only the text preview
+        # no document sent for free -- only the preview card (image + caption)
         assert m2.answer_document.await_count == 0
-        answer_texts = [call.args[0] for call in m2.answer.call_args_list]
-        assert any(t.startswith(handlers.FREE_PREVIEW_HEADER) for t in answer_texts)
+        assert m2.answer_photo.await_count == 1
+        assert m2.answer_photo.call_args.kwargs["caption"].startswith(handlers.FREE_PREVIEW_HEADER)
 
         # the result is held for a short-TTL purchase -- _send_html_report
         # (what cb_buy_full_report will call once a payment is confirmed)

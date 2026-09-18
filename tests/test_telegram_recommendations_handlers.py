@@ -83,19 +83,18 @@ def test_fresh_analysis_sends_free_preview_with_buy_button_and_no_html_yet(sessi
         message, sessions, extractor=object(), extractor_lock=extractor_lock, db_path=db_path, pending_purchases=pending_purchases,
     ))
 
-    # message.answer was called multiple times: progress, free preview text,
-    # history offer -- find the free preview among them
-    answer_texts = [call.args[0] for call in message.answer.call_args_list]
-    preview_texts = [t for t in answer_texts if t.startswith(handlers.FREE_PREVIEW_HEADER)]
-    assert len(preview_texts) == 1
-    preview = preview_texts[0]
+    # message.answer was called multiple times: progress, history offer --
+    # the free preview itself is now an image (see telegram_bot.preview_card),
+    # sent via answer_photo with this text as its caption.
+    assert message.answer_photo.await_count == 1
+    preview = message.answer_photo.call_args.kwargs["caption"]
+    assert preview.startswith(handlers.FREE_PREVIEW_HEADER)
     assert "Оценка:" in preview
     assert "PSL:" in preview
     assert "Score:" not in preview
 
     # the free preview came with the Buy button
-    preview_calls = [call for call in message.answer.call_args_list if call.args and call.args[0] == preview]
-    assert preview_calls[0].kwargs.get("reply_markup") is not None
+    assert message.answer_photo.call_args.kwargs.get("reply_markup") is not None
 
     # no document sent for free -- the HTML report is the paid product now
     assert message.answer_document.await_count == 0

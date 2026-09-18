@@ -120,8 +120,10 @@ def test_phase20_real_photo_full_lifecycle_a_through_k(db_path):
         asyncio.run(handlers.handle_photo(m_e2, sessions, extractor=extractor, extractor_lock=lock, db_path=db_path, pending_purchases=pending_purchases))
         assert sessions.get(user_e) is None  # cleared after success
         assert m_e2.answer_document.await_count == 0  # free preview only, no document yet
-        preview_texts = [call.args[0] for call in m_e2.answer.call_args_list if call.args and call.args[0].startswith(handlers.FREE_PREVIEW_HEADER)]
-        assert len(preview_texts) == 1
+        # the free preview is now an image card (see telegram_bot.preview_card),
+        # sent via answer_photo with this text as its caption.
+        assert m_e2.answer_photo.await_count == 1
+        assert m_e2.answer_photo.call_args.kwargs["caption"].startswith(handlers.FREE_PREVIEW_HEADER)
         measurements["E_complete_flow"] = {"completed": True}
 
         # --- F: HTML generation (paid product, generated on demand) -------------

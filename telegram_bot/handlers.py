@@ -67,6 +67,7 @@ from telegram_bot.keyboards import (
     waiting_for_profile_keyboard,
 )
 from telegram_bot import yookassa_client
+from telegram_bot.preview_card import decode_embedded_image_bgr, render_preview_card
 from telegram_bot.pending_purchase import PENDING_PURCHASE_TTL, PendingPurchaseStore
 from telegram_bot.ratelimit import RateLimiter
 from telegram_bot.services import (
@@ -101,6 +102,20 @@ from telegram_bot.states import UserState
 # typo fix does not need a bump; a change to WHAT is collected/retained
 # does). See telegram_bot/history.py's has_given_consent/record_consent.
 CONSENT_POLICY_VERSION = "1"
+
+# The bot's own @username never changes at runtime -- fetched once (get_me,
+# the same call cb_buy_full_report already makes per-purchase) and cached
+# module-wide so the free-preview card (see _finalize) doesn't pay a network
+# round-trip on every single analysis.
+_bot_username_cache: Optional[str] = None
+
+
+async def _get_bot_username(bot: Bot) -> str:
+    global _bot_username_cache
+    if _bot_username_cache is None:
+        me = await bot.get_me()
+        _bot_username_cache = me.username
+    return _bot_username_cache
 
 logger = logging.getLogger(__name__)
 router = Router(name="looksmax_mvp")
@@ -261,6 +276,11 @@ QUEUE_POSITION_TEXT = "⏳ Сейчас обрабатываю другие оц
 # anymore -- see docs/06_face_engine_redesign.md sec.31.
 REPORT_CAPTION = "📄 Основной отчёт"
 HTML_REPORT_CAPTION = "🌐 Отчёт"
+# Sent alongside HTML_REPORT_CAPTION's document once a purchase is confirmed
+# (see _deliver_html_report_by_user_id) -- the SAME preview card the free
+# preview showed, re-rendered with blurred=False so every category number
+# is legible (see telegram_bot.preview_card.render_preview_card).
+UNLOCKED_CARD_CAPTION = "🔓 Полный разбор открыт"
 INVALID_CONTENT_TEXT = "Жду фотографию 📸\n\nОтправь фото лица анфас."
 # Phase 19 sec.13-14: 📎 document upload -- Telegram does not recompress a
 # document the way it does a `photo` (see docs/06_face_engine_redesign.md
@@ -1578,15 +1598,26 @@ async def _finalize(
 
     # Monetization: the full HTML report (metrics, photo annotations,
     # recommendations) is now the PAID product -- what every analysis gets
-    # for free is a short text-only preview (score + tier + top strengths,
-    # see _format_free_preview) plus a Buy button. The critical path (a
-    # failure here IS reported to the user) is now building/sending that
-    # preview, not HTML generation -- render_html only runs once payment is
-    # confirmed (see cb_buy_full_report) or via the legacy render_pdf/
-    # _send_report/_send_html_report paths kept for history/tests.
+    # for free is a branded PNG "reveal" card (score + tier + category
+    # breakdown, see telegram_bot.preview_card) with the free-preview text
+    # as its caption, plus a Buy button. Content-marketing motivated: this
+    # card is designed to be reposted as-is (has its own watermark/CTA), so
+    # a plain text message no longer serves the product's own marketing
+    # loop the way an image does. The critical path (a failure here IS
+    # reported to the user) is now building/sending that card, not HTML
+    # generation -- render_html only runs once payment is confirmed (see
+    # cb_buy_full_report) or via the legacy render_pdf/_send_report/
+    # _send_html_report paths kept for history/tests.
     try:
         recommendations = build_recommendations(result)
-        await chat.answer(_format_free_preview(result, recommendations), reply_markup=free_preview_keyboard())
+        bot_username = await _get_bot_username(chat.bot)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:  # Phase 22: see _send_html_report's docstring
+            card_path = Path(tmp_dir) / "preview.png"
+            render_preview_card(result, front_image, bot_username, card_path, blurred=True)
+            await chat.answer_photo(
+                FSInputFile(card_path), caption=_format_free_preview(result, recommendations),
+                reply_markup=free_preview_keyboard(),
+            )
         await _safe_edit(progress, PROGRESS_DONE)
         logger.info("user_id=%s event=free_preview_sent", user_id)
     except Exception:
@@ -1660,9 +1691,38 @@ async def _deliver_html_report_by_user_id(bot: Bot, user_id: int, result: Analys
     have a bare user_id and a Bot instance -- no Message/CallbackQuery to
     call .answer_document on -- e.g. _poll_payment_and_deliver, which runs
     in a background asyncio task well after the callback that started it
-    has already returned."""
+    has already returned. Also used by cb_buy_full_report's admin-whitelist
+    bypass, so both a real payment and a free admin unlock get identical
+    delivery.
+
+    Monetization: a confirmed purchase re-sends the SAME preview card, this
+    time with blurred=False (every category number legible), followed by
+    the full HTML document -- the free preview's blurred numbers (see
+    _finalize) are the thing being unlocked. result.front_image is the
+    embed_images=True photo _finalize already produced (see
+    cv_pipeline/analyze.py's embed_images docstring) -- decoded back to BGR
+    rather than needing the raw upload array again, which is long gone by
+    the time a payment confirms (this runs well after _finalize returned)."""
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
-        html_path = Path(tmp_dir) / "report.html"
+        tmp_path = Path(tmp_dir)
+        # The card is a bonus on top of the HTML document, which is the
+        # actual paid deliverable and must never fail to send because of a
+        # problem rendering the card (a corrupt/undecodable embedded photo,
+        # a Pillow hiccup) -- swallowed and logged, same posture as
+        # _send_photo_instructions' best-effort image send.
+        if result.front_image is not None:
+            try:
+                bot_username = await _get_bot_username(bot)
+                front_bgr = decode_embedded_image_bgr(result.front_image)
+                card_path = tmp_path / "unlocked.png"
+                render_preview_card(result, front_bgr, bot_username, card_path, blurred=False)
+                await bot.send_photo(user_id, FSInputFile(card_path), caption=UNLOCKED_CARD_CAPTION)
+            except Exception:
+                logger.exception("user_id=%s event=unlocked_card_failed", user_id)
+        else:
+            logger.warning("user_id=%s event=unlocked_card_skipped_no_embedded_photo", user_id)
+
+        html_path = tmp_path / "report.html"
         await render_html(result, html_path)
         await bot.send_document(user_id, FSInputFile(html_path), caption=HTML_REPORT_CAPTION)
 
