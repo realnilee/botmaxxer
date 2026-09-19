@@ -155,10 +155,20 @@ def render_preview_card(
     img.paste(face_img, (avatar_x, avatar_top), mask)
 
     # --- headline PSL score --------------------------------------------
+    # blurred=True hides EVERY number on the card (score, tier, categories)
+    # -- only the color-coded verdict (good/mid/bad) and the person's own
+    # photo stay visible pre-payment, per explicit product instruction:
+    # maximum curiosity, zero readable numbers until purchase.
     score = result.psl.score_0_100 if result.psl is not None else None
     score_color = _tier_color(score)
     score_y = avatar_top + avatar_d + 95
-    _draw_centered_text(draw, (_CARD_W / 2 - 40, score_y), f"{score:.1f}" if score is not None else "—", _font(110, bold=True), score_color)
+    score_font = _font(110, bold=True)
+    score_center = (_CARD_W / 2 - 40, score_y)
+    score_text = f"{score:.1f}" if score is not None else "—"
+    if blurred and score is not None:
+        _draw_blurred_centered_text(img, score_center, score_text, score_font, score_color, blur_radius=22)
+    else:
+        _draw_centered_text(draw, score_center, score_text, score_font, score_color)
     _draw_centered_text(draw, (_CARD_W / 2 + 145, score_y + 32), "/100", _font(38), _MUTED)
 
     # --- tier pill -------------------------------------------------------
@@ -174,7 +184,11 @@ def render_preview_card(
             pill_h = 56
             px = (_CARD_W - pill_w) / 2
             draw.rounded_rectangle([px, tier_y, px + pill_w, tier_y + pill_h], radius=pill_h / 2, fill=score_color)
-            _draw_centered_text(draw, (_CARD_W / 2, tier_y + pill_h / 2), tier_text, tf, _BG)
+            tier_center = (_CARD_W / 2, tier_y + pill_h / 2)
+            if blurred:
+                _draw_blurred_centered_text(img, tier_center, tier_text, tf, _BG, blur_radius=10)
+            else:
+                _draw_centered_text(draw, tier_center, tier_text, tf, _BG)
             tier_y += pill_h
 
     # --- Структура / Гармония / Подача category boxes ----------------

@@ -45,6 +45,14 @@ CREATE TABLE IF NOT EXISTS user_consent (
     consent_timestamp TEXT NOT NULL,
     policy_version TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS purchases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    telegram_user_id INTEGER NOT NULL,
+    amount_rub INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_purchases_user
+    ON purchases (telegram_user_id);
 """
 
 # Pre-launch deployment hardening: WAL mode lets readers (list/get/count)
@@ -297,5 +305,43 @@ def delete_consent(db_path: Path, telegram_user_id: int) -> bool:
         with conn:
             cursor = conn.execute("DELETE FROM user_consent WHERE telegram_user_id = ?", (telegram_user_id,))
             return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def has_purchased_before(db_path: Path, telegram_user_id: int) -> bool:
+    """Monetization: the first-purchase discount (see handlers.py's
+    _price_for_user) needs a DURABLE record of whether this user has ever
+    completed a real paid purchase -- in-memory state would reset on every
+    bot restart and let a returning user re-claim the discount. Only real
+    ЮKassa purchases are recorded here (see record_purchase), never the
+    admin-whitelist free bypass -- that's not a purchase."""
+    conn = _connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM purchases WHERE telegram_user_id = ? LIMIT 1", (telegram_user_id,),
+        ).fetchone()
+        return row is not None
+    finally:
+        conn.close()
+
+
+def record_purchase(db_path: Path, telegram_user_id: int, *, amount_rub: int) -> None:
+    """Called once a ЮKassa payment is CONFIRMED succeeded (see
+    handlers.py::_poll_payment_and_deliver) -- never on payment creation,
+    so a payment that's abandoned/canceled never counts against the
+    first-purchase discount. Append-only (unlike user_consent's upsert):
+    every purchase is its own row, not a single "have they ever bought"
+    flag, so this doubles as real revenue history -- something this
+    codebase had no durable record of before (only ephemeral journald
+    log lines)."""
+    created_at = datetime.now(timezone.utc).isoformat()
+    conn = _connect(db_path)
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO purchases (telegram_user_id, amount_rub, created_at) VALUES (?, ?, ?)",
+                (telegram_user_id, amount_rub, created_at),
+            )
     finally:
         conn.close()

@@ -48,6 +48,7 @@ from telegram_bot.keyboards import (
     MENU_HISTORY_TEXT,
     MENU_NEW_ANALYSIS_TEXT,
     MENU_SHOP_TEXT,
+    PRICE_FIRST_PURCHASE_RUB,
     PRICE_FULL_REPORT_RUB,
     cancel_keyboard,
     consent_keyboard,
@@ -116,6 +117,18 @@ async def _get_bot_username(bot: Bot) -> str:
         me = await bot.get_me()
         _bot_username_cache = me.username
     return _bot_username_cache
+
+
+def _price_for_user(db_path: Path, user_id: int) -> int:
+    """Growth hack: a user's first-ever purchase is discounted to
+    PRICE_FIRST_PURCHASE_RUB (50₽), every purchase after that is the full
+    PRICE_FULL_REPORT_RUB (150₽) -- see history.has_purchased_before/
+    record_purchase for the durable (survives restarts) tracking this
+    relies on. The admin whitelist bypass (cb_buy_full_report) never calls
+    this -- it isn't a purchase at all, so it can't consume the discount."""
+    if history.has_purchased_before(db_path, user_id):
+        return PRICE_FULL_REPORT_RUB
+    return PRICE_FIRST_PURCHASE_RUB
 
 logger = logging.getLogger(__name__)
 router = Router(name="looksmax_mvp")
@@ -361,6 +374,16 @@ FREE_PREVIEW_UPSELL_TEXT = (
     "Это только начало разбора. В полном отчёте — все метрики лица с "
     "аннотациями на твоём фото и персональные рекомендации."
 )
+# Growth hack: shown instead of FREE_PREVIEW_UPSELL_TEXT when
+# _price_for_user says this user is still eligible for the first-purchase
+# discount (see keyboards.PRICE_FIRST_PURCHASE_RUB) -- {full} is filled in
+# at format time so a future price change to either constant doesn't need a
+# second edit here.
+FREE_PREVIEW_UPSELL_TEXT_DISCOUNTED = (
+    "Это только начало разбора. В полном отчёте — все метрики лица с "
+    "аннотациями на твоём фото и персональные рекомендации.\n\n"
+    "🎁 Первая покупка — {price}₽ вместо {full}₽, только сейчас."
+)
 
 # Shown by /shop and the "💳 Магазин" menu button -- must work WITHOUT a
 # prior analysis (see _send_shop_screen), since this is also the screen
@@ -500,7 +523,7 @@ def _format_recommendations_summary(result: AnalysisResult, recommendations: Rec
 _FREE_PREVIEW_MAX_STRENGTHS = 3
 
 
-def _format_free_preview(result: AnalysisResult, recommendations: RecommendationResult) -> str:
+def _format_free_preview(result: AnalysisResult, recommendations: RecommendationResult, price: int = PRICE_FULL_REPORT_RUB) -> str:
     """Monetization: what a user sees for free after an analysis --
     score + PSL tier + up to _FREE_PREVIEW_MAX_STRENGTHS strengths, text
     only, no file. Deliberately narrower than the old
@@ -509,7 +532,9 @@ def _format_free_preview(result: AnalysisResult, recommendations: Recommendation
     keyboards.PRICE_FULL_REPORT_RUB and free_preview_keyboard()).
     recommendations.strengths is the SAME list/ranking the full report's
     strengths section uses (cv_pipeline/recommendations.py), just capped
-    shorter and title-only (no description) here."""
+    shorter and title-only (no description) here. `price` is display-only
+    (see _price_for_user) -- picks which upsell line to show, never what's
+    actually charged."""
     score = result.psl.score_0_100 if result.psl is not None else None
     tier = result.psl.tier_label if result.psl is not None else None
     lines = [FREE_PREVIEW_HEADER, ""]
@@ -521,7 +546,10 @@ def _format_free_preview(result: AnalysisResult, recommendations: Recommendation
         for item in recommendations.strengths[:_FREE_PREVIEW_MAX_STRENGTHS]:
             lines.append(f"• {item.title}")
     lines.append("")
-    lines.append(FREE_PREVIEW_UPSELL_TEXT)
+    if price < PRICE_FULL_REPORT_RUB:
+        lines.append(FREE_PREVIEW_UPSELL_TEXT_DISCOUNTED.format(price=price, full=PRICE_FULL_REPORT_RUB))
+    else:
+        lines.append(FREE_PREVIEW_UPSELL_TEXT)
     return "\n".join(lines)
 
 
@@ -785,7 +813,7 @@ async def cb_start_analysis(callback: CallbackQuery, sessions: SessionManager, d
 
 
 @router.callback_query(F.data == CB_BUY_FULL_REPORT)
-async def cb_buy_full_report(callback: CallbackQuery, pending_purchases: PendingPurchaseStore) -> None:
+async def cb_buy_full_report(callback: CallbackQuery, pending_purchases: PendingPurchaseStore, db_path: Path) -> None:
     """Monetization: tapping Buy (from BOTH the free-preview keyboard and
     the /shop keyboard -- same callback_data, see
     keyboards.free_preview_keyboard/shop_keyboard) creates a real ЮKassa
@@ -836,11 +864,12 @@ async def cb_buy_full_report(callback: CallbackQuery, pending_purchases: Pending
 
     bot_user = await callback.bot.get_me()
     return_url = f"https://t.me/{bot_user.username}"
+    price = _price_for_user(db_path, user_id)
     try:
         payment = await yookassa_client.create_payment(
             shop_id=bot_config.YOOKASSA_SHOP_ID,
             secret_key=bot_config.YOOKASSA_SECRET_KEY,
-            amount_rub=PRICE_FULL_REPORT_RUB,
+            amount_rub=price,
             description="Полный разбор внешности — Botmaxxer",
             return_url=return_url,
         )
@@ -854,15 +883,17 @@ async def cb_buy_full_report(callback: CallbackQuery, pending_purchases: Pending
         await callback.message.answer(PAYMENT_CREATION_FAILED_TEXT)
         return
 
-    logger.info("user_id=%s event=payment_created payment_id=%s", user_id, payment.payment_id)
+    logger.info("user_id=%s event=payment_created payment_id=%s amount_rub=%s", user_id, payment.payment_id, price)
     await callback.message.answer(
         PAYMENT_LINK_TEXT, reply_markup=payment_link_keyboard(payment.confirmation_url),
     )
-    asyncio.create_task(_poll_payment_and_deliver(callback.bot, user_id, payment.payment_id, pending_purchases))
+    asyncio.create_task(
+        _poll_payment_and_deliver(callback.bot, user_id, payment.payment_id, pending_purchases, db_path, price),
+    )
 
 
 async def _poll_payment_and_deliver(
-    bot: Bot, user_id: int, payment_id: str, pending_purchases: PendingPurchaseStore,
+    bot: Bot, user_id: int, payment_id: str, pending_purchases: PendingPurchaseStore, db_path: Path, amount_rub: int,
 ) -> None:
     """Background task started right after a payment is created -- this bot
     has no HTTP server to receive ЮKassa's webhook, so confirmation is done
@@ -885,6 +916,14 @@ async def _poll_payment_and_deliver(
 
         if status == "succeeded":
             logger.info("user_id=%s event=payment_confirmed payment_id=%s", user_id, payment_id)
+            # Recorded as soon as the money is confirmed moved, regardless of
+            # whether delivery below succeeds -- a delivery failure (network
+            # hiccup, card rendering bug) must never let the SAME real
+            # payment re-claim the first-purchase discount on a retry.
+            try:
+                history.record_purchase(db_path, user_id, amount_rub=amount_rub)
+            except Exception:
+                logger.exception("user_id=%s event=purchase_record_failed payment_id=%s", user_id, payment_id)
             result = pending_purchases.pop_if_valid(user_id)
             if result is None:
                 logger.info("user_id=%s event=pending_purchase_missing_after_payment payment_id=%s", user_id, payment_id)
@@ -1611,12 +1650,13 @@ async def _finalize(
     try:
         recommendations = build_recommendations(result)
         bot_username = await _get_bot_username(chat.bot)
+        price = _price_for_user(db_path, user_id)
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:  # Phase 22: see _send_html_report's docstring
             card_path = Path(tmp_dir) / "preview.png"
             render_preview_card(result, front_image, bot_username, card_path, blurred=True)
             await chat.answer_photo(
-                FSInputFile(card_path), caption=_format_free_preview(result, recommendations),
-                reply_markup=free_preview_keyboard(),
+                FSInputFile(card_path), caption=_format_free_preview(result, recommendations, price),
+                reply_markup=free_preview_keyboard(price),
             )
         await _safe_edit(progress, PROGRESS_DONE)
         logger.info("user_id=%s event=free_preview_sent", user_id)

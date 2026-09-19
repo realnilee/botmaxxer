@@ -34,6 +34,7 @@ from telegram_bot.keyboards import (
     CB_SEX_FEMALE,
     CB_SEX_MALE,
     CB_START_ANALYSIS,
+    PRICE_FIRST_PURCHASE_RUB,
     PRICE_FULL_REPORT_RUB,
 )
 from telegram_bot.pending_purchase import PendingPurchaseStore
@@ -1532,7 +1533,7 @@ def _fake_payment_result(payment_id: str = "fake_payment_id", confirmation_url: 
     return _yookassa_client.PaymentResult(payment_id=payment_id, status="pending", confirmation_url=confirmation_url)
 
 
-def test_buy_tapped_without_shop_credentials_shows_coming_soon(monkeypatch):
+def test_buy_tapped_without_shop_credentials_shows_coming_soon(monkeypatch, db_path):
     """No YOOKASSA_SHOP_ID/YOOKASSA_SECRET_KEY configured -> the
     pre-payments fallback, never a raw exception or a broken API call."""
     monkeypatch.setattr(handlers.bot_config, "YOOKASSA_SHOP_ID", None)
@@ -1542,13 +1543,13 @@ def test_buy_tapped_without_shop_credentials_shows_coming_soon(monkeypatch):
     user_id = 555001
     callback = _make_callback(user_id, CB_BUY_FULL_REPORT)
 
-    asyncio.run(handlers.cb_buy_full_report(callback, PendingPurchaseStore()))
+    asyncio.run(handlers.cb_buy_full_report(callback, PendingPurchaseStore(), db_path))
 
     create_payment_mock.assert_not_called()
     callback.message.answer.assert_awaited_once_with(handlers.PAYMENTS_COMING_SOON_TEXT)
 
 
-def test_buy_tapped_with_no_pending_analysis_asks_for_new_photo(monkeypatch):
+def test_buy_tapped_with_no_pending_analysis_asks_for_new_photo(monkeypatch, db_path):
     """Credentials ARE configured, but this user has no fresh AnalysisResult
     to sell (TTL expired, or /shop tapped with no analysis this session) --
     must never create (and charge for) a payment for a report that can't
@@ -1560,16 +1561,20 @@ def test_buy_tapped_with_no_pending_analysis_asks_for_new_photo(monkeypatch):
     user_id = 555002
     callback = _make_callback(user_id, CB_BUY_FULL_REPORT)
 
-    asyncio.run(handlers.cb_buy_full_report(callback, PendingPurchaseStore()))
+    asyncio.run(handlers.cb_buy_full_report(callback, PendingPurchaseStore(), db_path))
 
     create_payment_mock.assert_not_called()
     callback.message.answer.assert_awaited_once_with(handlers.PENDING_PURCHASE_EXPIRED_TEXT)
 
 
-def test_buy_tapped_creates_payment_and_sends_link(monkeypatch, pending_purchases):
+def test_buy_tapped_creates_payment_and_sends_link(monkeypatch, pending_purchases, db_path):
     """The core happy path: with credentials configured and a pending
     analysis, tapping Buy must create a real ЮKassa payment (correct
-    amount/description/return_url) and show the buyer a link to it."""
+    amount/description/return_url) and show the buyer a link to it. This
+    user has never purchased before, so the charged amount is the
+    first-purchase discount, not the full price -- see
+    test_buy_tapped_charges_full_price_for_a_returning_buyer for the
+    other branch."""
     monkeypatch.setattr(handlers.bot_config, "YOOKASSA_SHOP_ID", "1399480")
     monkeypatch.setattr(handlers.bot_config, "YOOKASSA_SECRET_KEY", "fake_secret_key")
     user_id = 555003
@@ -1583,19 +1588,40 @@ def test_buy_tapped_creates_payment_and_sends_link(monkeypatch, pending_purchase
     callback = _make_callback(user_id, CB_BUY_FULL_REPORT)
     callback.bot.get_me = AsyncMock(return_value=MagicMock(username="FaceMetricss_bot"))
 
-    asyncio.run(handlers.cb_buy_full_report(callback, pending_purchases))
+    asyncio.run(handlers.cb_buy_full_report(callback, pending_purchases, db_path))
 
     create_payment_mock.assert_awaited_once()
     kwargs = create_payment_mock.call_args.kwargs
     assert kwargs["shop_id"] == "1399480"
     assert kwargs["secret_key"] == "fake_secret_key"
-    assert kwargs["amount_rub"] == PRICE_FULL_REPORT_RUB
+    assert kwargs["amount_rub"] == PRICE_FIRST_PURCHASE_RUB
     assert kwargs["return_url"] == "https://t.me/FaceMetricss_bot"
     callback.message.answer.assert_awaited_once()
     assert callback.message.answer.call_args.args[0] == handlers.PAYMENT_LINK_TEXT
 
 
-def test_buy_tapped_with_api_error_shows_creation_failed(monkeypatch, pending_purchases):
+def test_buy_tapped_charges_full_price_for_a_returning_buyer(monkeypatch, pending_purchases, db_path):
+    """A user who already has a recorded purchase (history.record_purchase)
+    is charged the regular price, not the first-purchase discount -- the
+    discount is a one-time thing, not a standing lower price."""
+    monkeypatch.setattr(handlers.bot_config, "YOOKASSA_SHOP_ID", "1399480")
+    monkeypatch.setattr(handlers.bot_config, "YOOKASSA_SECRET_KEY", "fake_secret_key")
+    user_id = 555013
+    history.record_purchase(db_path, user_id, amount_rub=PRICE_FIRST_PURCHASE_RUB)
+    pending_purchases.put(user_id, _fake_result(front_ok=True, embedded=True))
+    create_payment_mock = AsyncMock(return_value=_fake_payment_result())
+    monkeypatch.setattr(handlers.yookassa_client, "create_payment", create_payment_mock)
+    monkeypatch.setattr(handlers, "_PAYMENT_POLL_INTERVAL_SECONDS", 999999.0)
+
+    callback = _make_callback(user_id, CB_BUY_FULL_REPORT)
+    callback.bot.get_me = AsyncMock(return_value=MagicMock(username="FaceMetricss_bot"))
+
+    asyncio.run(handlers.cb_buy_full_report(callback, pending_purchases, db_path))
+
+    assert create_payment_mock.call_args.kwargs["amount_rub"] == PRICE_FULL_REPORT_RUB
+
+
+def test_buy_tapped_with_api_error_shows_creation_failed(monkeypatch, pending_purchases, db_path):
     """ЮKassa's API itself rejects the request (e.g. the merchant account
     isn't fully activated yet) -- must show a friendly error, never crash
     or silently produce a payment link that doesn't work."""
@@ -1610,16 +1636,18 @@ def test_buy_tapped_with_api_error_shows_creation_failed(monkeypatch, pending_pu
     callback = _make_callback(user_id, CB_BUY_FULL_REPORT)
     callback.bot.get_me = AsyncMock(return_value=MagicMock(username="FaceMetricss_bot"))
 
-    asyncio.run(handlers.cb_buy_full_report(callback, pending_purchases))
+    asyncio.run(handlers.cb_buy_full_report(callback, pending_purchases, db_path))
 
     callback.message.answer.assert_awaited_once_with(handlers.PAYMENT_CREATION_FAILED_TEXT)
 
 
-def test_poll_payment_delivers_report_on_success(monkeypatch, pending_purchases):
+def test_poll_payment_delivers_report_on_success(monkeypatch, pending_purchases, db_path):
     """The core paid path: once ЮKassa reports status="succeeded", the SAME
     AnalysisResult stashed right after the free preview is turned into a
     real HTML document and sent to the buyer directly (bot.send_document,
-    since this runs in a background task with no Message/CallbackQuery)."""
+    since this runs in a background task with no Message/CallbackQuery).
+    The purchase is also durably recorded (see history.record_purchase),
+    so this same user's NEXT purchase charges full price."""
     monkeypatch.setattr(handlers, "_PAYMENT_POLL_INTERVAL_SECONDS", 0.0)
     monkeypatch.setattr(handlers.bot_config, "YOOKASSA_SHOP_ID", "1399480")
     monkeypatch.setattr(handlers.bot_config, "YOOKASSA_SECRET_KEY", "fake_secret_key")
@@ -1630,19 +1658,23 @@ def test_poll_payment_delivers_report_on_success(monkeypatch, pending_purchases)
 
     bot = MagicMock()
     bot.send_document = AsyncMock()
+    bot.send_photo = AsyncMock()
     bot.send_message = AsyncMock()
 
-    asyncio.run(handlers._poll_payment_and_deliver(bot, user_id, "fake_payment_id", pending_purchases))
+    assert history.has_purchased_before(db_path, user_id) is False
+    asyncio.run(handlers._poll_payment_and_deliver(bot, user_id, "fake_payment_id", pending_purchases, db_path, PRICE_FIRST_PURCHASE_RUB))
 
     assert bot.send_document.await_count == 1
     assert bot.send_document.call_args.kwargs.get("caption") == handlers.HTML_REPORT_CAPTION
     # consumed, not left around for a second delivery
     assert pending_purchases.pop_if_valid(user_id) is None
+    assert history.has_purchased_before(db_path, user_id) is True
 
 
-def test_poll_payment_stops_on_canceled_status(monkeypatch, pending_purchases):
+def test_poll_payment_stops_on_canceled_status(monkeypatch, pending_purchases, db_path):
     """A canceled payment must never deliver a report -- the money never
-    actually moved."""
+    actually moved, so the first-purchase discount must NOT be consumed
+    either."""
     monkeypatch.setattr(handlers, "_PAYMENT_POLL_INTERVAL_SECONDS", 0.0)
     user_id = 555006
     pending_purchases.put(user_id, _fake_result(front_ok=True, embedded=True))
@@ -1652,19 +1684,21 @@ def test_poll_payment_stops_on_canceled_status(monkeypatch, pending_purchases):
     bot.send_document = AsyncMock()
     bot.send_message = AsyncMock()
 
-    asyncio.run(handlers._poll_payment_and_deliver(bot, user_id, "fake_payment_id", pending_purchases))
+    asyncio.run(handlers._poll_payment_and_deliver(bot, user_id, "fake_payment_id", pending_purchases, db_path, PRICE_FIRST_PURCHASE_RUB))
 
     bot.send_document.assert_not_called()
     # the pending purchase must survive a canceled payment -- the buyer may
     # retry checkout and still needs their analysis available
     assert pending_purchases.pop_if_valid(user_id) is not None
+    assert history.has_purchased_before(db_path, user_id) is False
 
 
-def test_poll_payment_with_expired_pending_purchase_notifies_instead_of_crashing(monkeypatch):
+def test_poll_payment_with_expired_pending_purchase_notifies_instead_of_crashing(monkeypatch, db_path):
     """Payment succeeded, but the AnalysisResult's TTL expired in the
     meantime (a slow checkout) -- the money is real and already charged, so
     this must never crash or silently produce a broken report; it notifies
-    the buyer instead."""
+    the buyer instead. The purchase is still recorded -- the charge really
+    happened regardless of whether delivery could complete."""
     monkeypatch.setattr(handlers, "_PAYMENT_POLL_INTERVAL_SECONDS", 0.0)
     monkeypatch.setattr(handlers.yookassa_client, "get_payment_status", AsyncMock(return_value="succeeded"))
     empty_store = PendingPurchaseStore()
@@ -1673,7 +1707,8 @@ def test_poll_payment_with_expired_pending_purchase_notifies_instead_of_crashing
     bot.send_document = AsyncMock()
     bot.send_message = AsyncMock()
 
-    asyncio.run(handlers._poll_payment_and_deliver(bot, 555007, "fake_payment_id", empty_store))
+    asyncio.run(handlers._poll_payment_and_deliver(bot, 555007, "fake_payment_id", empty_store, db_path, PRICE_FIRST_PURCHASE_RUB))
 
     bot.send_document.assert_not_called()
     bot.send_message.assert_awaited_once_with(555007, handlers.PENDING_PURCHASE_EXPIRED_TEXT)
+    assert history.has_purchased_before(db_path, 555007) is True

@@ -31,6 +31,12 @@ MENU_SHOP_TEXT = "💳 Магазин"
 # unit -- kopecks for RUB).
 PRICE_FULL_REPORT_RUB = 150
 
+# Growth hack: a user's FIRST purchase ever is discounted -- see
+# handlers.py::_price_for_user (checked against telegram_bot.history's
+# durable `purchases` table, never the /shop screen -- that one stays a
+# fixed PRICE_FULL_REPORT_RUB screenshot, see shop_keyboard's docstring).
+PRICE_FIRST_PURCHASE_RUB = 50
+
 CB_BUY_FULL_REPORT = "buy:full_report"
 
 CB_CONSENT_AGREE = "consent:agree"
@@ -213,14 +219,16 @@ def history_entry_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-def free_preview_keyboard() -> InlineKeyboardMarkup:
-    """Shown directly under the free text-only preview (score + tier + top
-    strengths, see handlers.py::_format_free_preview) -- the single upsell
-    to the paid full HTML report. Same CB_BUY_FULL_REPORT callback as
-    shop_keyboard() below; cb_buy_full_report doesn't need to know which
-    screen the tap came from."""
+def free_preview_keyboard(price: int = PRICE_FULL_REPORT_RUB) -> InlineKeyboardMarkup:
+    """Shown directly under the free preview card (score + tier + blurred
+    category numbers, see handlers.py::_format_free_preview/preview_card.py)
+    -- the single upsell to the paid full HTML report. Same
+    CB_BUY_FULL_REPORT callback as shop_keyboard() below; cb_buy_full_report
+    doesn't need to know which screen the tap came from -- it independently
+    recomputes the same price via _price_for_user, this parameter only
+    controls what the BUTTON TEXT shows, never what's actually charged."""
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"💳 Купить полный разбор — {PRICE_FULL_REPORT_RUB}₽", callback_data=CB_BUY_FULL_REPORT)],
+        [InlineKeyboardButton(text=f"💳 Купить полный разбор — {price}₽", callback_data=CB_BUY_FULL_REPORT)],
     ])
 
 
