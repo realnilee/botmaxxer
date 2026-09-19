@@ -35,3 +35,6 @@ test_photos/profile_dataset/
 # coordinates) used to build the calibration ground truth above -- a
 # dev-time calibration aid, not something the running bot needs.
 scripts/annotation_tool/
+
+# created as an empty side effect by tests that pass a dummy db_path
+irrelevant.db*
