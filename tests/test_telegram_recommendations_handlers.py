@@ -16,6 +16,7 @@ import pytest
 import telegram_bot.handlers as handlers
 import telegram_bot.history as history
 import telegram_bot.services as services
+from telegram_bot.keyboards import CB_BUY_FULL_REPORT, CB_SHOW_PACKS
 from telegram_bot.pending_purchase import PendingPurchaseStore
 from telegram_bot.session import SessionManager
 from telegram_bot.states import UserState
@@ -89,12 +90,22 @@ def test_fresh_analysis_sends_free_preview_with_buy_button_and_no_html_yet(sessi
     assert message.answer_photo.await_count == 1
     preview = message.answer_photo.call_args.kwargs["caption"]
     assert preview.startswith(handlers.FREE_PREVIEW_HEADER)
-    assert "Оценка:" in preview
-    assert "PSL:" in preview
-    assert "Score:" not in preview
+    assert "разблокировать" in preview  # sales copy, not result data
 
-    # the free preview came with the Buy button
-    assert message.answer_photo.call_args.kwargs.get("reply_markup") is not None
+    # the card's blur is the paywall -- the caption must NOT spell out the
+    # very result that's being blurred (score, tier, strengths)
+    score = fake_result.psl.score_0_100
+    assert "Оценка:" not in preview
+    assert "PSL:" not in preview
+    assert "Сильные стороны" not in preview
+    assert f"{score:.1f}" not in preview
+
+    # the free preview came with the Buy button plus the packs entry point
+    markup = message.answer_photo.call_args.kwargs.get("reply_markup")
+    assert markup is not None
+    callbacks = [button.callback_data for row in markup.inline_keyboard for button in row]
+    assert CB_BUY_FULL_REPORT in callbacks
+    assert CB_SHOW_PACKS in callbacks
 
     # no document sent for free -- the HTML report is the paid product now
     assert message.answer_document.await_count == 0
@@ -105,14 +116,13 @@ def test_fresh_analysis_sends_free_preview_with_buy_button_and_no_html_yet(sessi
 
 def test_free_preview_failure_is_reported_not_swallowed(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
     """Unlike the old HTML-is-the-critical-path behavior, building the free
-    preview (score/tier/recommendations.strengths) IS now the critical
-    path -- a failure here must surface to the user (REPORT_ERROR_TEXT),
-    not be swallowed the way the old best-effort recommendations summary
-    was."""
+    preview card IS now the critical path -- a failure here must surface to
+    the user (REPORT_ERROR_TEXT), not be swallowed the way the old
+    best-effort recommendations summary was."""
     fake_result = _accepted_result()
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=fake_result))
     monkeypatch.setattr(handlers, "render_html", AsyncMock(side_effect=lambda result, path: path))
-    monkeypatch.setattr(handlers, "build_recommendations", lambda result: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(handlers, "render_preview_card", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
 
     front_arr = np.zeros((5, 5, 3), dtype=np.uint8)
     session = sessions.get_or_create(31)

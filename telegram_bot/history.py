@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -53,6 +53,19 @@ CREATE TABLE IF NOT EXISTS purchases (
 );
 CREATE INDEX IF NOT EXISTS idx_purchases_user
     ON purchases (telegram_user_id);
+CREATE TABLE IF NOT EXISTS user_credits (
+    telegram_user_id INTEGER PRIMARY KEY,
+    credits INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS pending_pack_payments (
+    payment_id TEXT PRIMARY KEY,
+    telegram_user_id INTEGER NOT NULL,
+    pack_id TEXT NOT NULL,
+    credits INTEGER NOT NULL,
+    amount_rub INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+);
 """
 
 # Pre-launch deployment hardening: WAL mode lets readers (list/get/count)
@@ -343,5 +356,143 @@ def record_purchase(db_path: Path, telegram_user_id: int, *, amount_rub: int) ->
                 "INSERT INTO purchases (telegram_user_id, amount_rub, created_at) VALUES (?, ?, ?)",
                 (telegram_user_id, amount_rub, created_at),
             )
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Prepaid credits ("баланс разборов") -- see keyboards.PACKS. One credit =
+# one full report. Kept as a plain counter per user, mutated only through
+# the three functions below so every change is a single atomic SQL statement.
+# ---------------------------------------------------------------------------
+
+def get_credits(db_path: Path, telegram_user_id: int) -> int:
+    conn = _connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT credits FROM user_credits WHERE telegram_user_id = ?", (telegram_user_id,),
+        ).fetchone()
+        return int(row["credits"]) if row is not None else 0
+    finally:
+        conn.close()
+
+
+def add_credits(db_path: Path, telegram_user_id: int, amount: int) -> None:
+    conn = _connect(db_path)
+    try:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO user_credits (telegram_user_id, credits) VALUES (?, ?)
+                ON CONFLICT(telegram_user_id) DO UPDATE SET credits = credits + excluded.credits
+                """,
+                (telegram_user_id, amount),
+            )
+    finally:
+        conn.close()
+
+
+def consume_credit(db_path: Path, telegram_user_id: int) -> bool:
+    """Spends exactly one credit; False (and no change) if the balance is
+    already 0. A single conditional UPDATE, so two concurrent taps can never
+    push the balance below zero."""
+    conn = _connect(db_path)
+    try:
+        with conn:
+            cursor = conn.execute(
+                "UPDATE user_credits SET credits = credits - 1 WHERE telegram_user_id = ? AND credits > 0",
+                (telegram_user_id,),
+            )
+            return cursor.rowcount == 1
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Pack payments in flight. Persisted (unlike the single-report flow's
+# in-memory polling) because a pack has no short-lived AnalysisResult to
+# expire: a payment confirmed after a bot restart/deploy must still credit
+# the buyer, so unfinished payments are re-polled on startup (see
+# handlers.resume_pack_payment_polls).
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PendingPackPayment:
+    payment_id: str
+    telegram_user_id: int
+    pack_id: str
+    credits: int
+    amount_rub: int
+
+
+def create_pending_pack_payment(
+    db_path: Path, *, payment_id: str, telegram_user_id: int, pack_id: str, credits: int, amount_rub: int,
+) -> None:
+    created_at = datetime.now(timezone.utc).isoformat()
+    conn = _connect(db_path)
+    try:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO pending_pack_payments (payment_id, telegram_user_id, pack_id, credits, amount_rub, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (payment_id, telegram_user_id, pack_id, credits, amount_rub, created_at),
+            )
+    finally:
+        conn.close()
+
+
+def _row_to_pending_pack_payment(row: sqlite3.Row) -> PendingPackPayment:
+    return PendingPackPayment(
+        payment_id=row["payment_id"], telegram_user_id=row["telegram_user_id"], pack_id=row["pack_id"],
+        credits=row["credits"], amount_rub=row["amount_rub"],
+    )
+
+
+def claim_pending_pack_payment(db_path: Path, payment_id: str) -> Optional[PendingPackPayment]:
+    """Atomically flips a still-pending payment to 'done' and returns it --
+    or None if it was already claimed/canceled/unknown. This is the
+    idempotency guard: however many pollers (the original task plus a
+    post-restart resume) notice the same succeeded payment, only the one
+    whose UPDATE actually changes a row gets to credit the buyer."""
+    conn = _connect(db_path)
+    try:
+        with conn:
+            cursor = conn.execute(
+                "UPDATE pending_pack_payments SET status = 'done' WHERE payment_id = ? AND status = 'pending'",
+                (payment_id,),
+            )
+            if cursor.rowcount != 1:
+                return None
+            row = conn.execute("SELECT * FROM pending_pack_payments WHERE payment_id = ?", (payment_id,)).fetchone()
+            return _row_to_pending_pack_payment(row)
+    finally:
+        conn.close()
+
+
+def cancel_pending_pack_payment(db_path: Path, payment_id: str) -> None:
+    conn = _connect(db_path)
+    try:
+        with conn:
+            conn.execute(
+                "UPDATE pending_pack_payments SET status = 'canceled' WHERE payment_id = ? AND status = 'pending'",
+                (payment_id,),
+            )
+    finally:
+        conn.close()
+
+
+def list_pending_pack_payments(db_path: Path, *, max_age_seconds: float) -> list[PendingPackPayment]:
+    """Still-pending payments created within the last max_age_seconds --
+    older ones are treated as abandoned (ЮKassa itself expires an unpaid
+    payment, so polling them forever would only waste API calls)."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=max_age_seconds)).isoformat()
+    conn = _connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT * FROM pending_pack_payments WHERE status = 'pending' AND created_at >= ?", (cutoff,),
+        ).fetchall()
+        return [_row_to_pending_pack_payment(row) for row in rows]
     finally:
         conn.close()

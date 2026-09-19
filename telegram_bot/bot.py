@@ -19,7 +19,7 @@ from aiogram.types import BotCommand
 
 from cv_pipeline.landmarks import FaceLandmarkExtractor
 from telegram_bot.config import DATABASE_PATH, require_token
-from telegram_bot.handlers import router
+from telegram_bot.handlers import resume_pack_payment_polls, router
 from telegram_bot.history import init_db
 from telegram_bot.pending_purchase import PendingPurchaseStore
 from telegram_bot.ratelimit import RateLimiter
@@ -119,6 +119,11 @@ async def main() -> None:
         dispatcher["sessions"] = SessionManager()
         dispatcher["db_path"] = DATABASE_PATH
         dispatcher["pending_purchases"] = PendingPurchaseStore()
+        # Pack payments that were mid-checkout when the bot last stopped
+        # (e.g. a deploy) must still credit their buyers -- see
+        # handlers.resume_pack_payment_polls.
+        resumed = resume_pack_payment_polls(bot, dispatcher["pending_purchases"], DATABASE_PATH)
+        logger.info("event=pack_payment_polls_resumed count=%s", resumed)
         # Pre-launch hardening: general message limiter (20 messages / 10s
         # per user -- generous enough for normal use, e.g. mashing through
         # history pagination, but stops a deliberate flood) and a much

@@ -1033,12 +1033,12 @@ def test_unexpected_analysis_exception_gives_safe_message(sessions, extractor_lo
 
 
 def test_free_preview_generation_exception_gives_safe_message_not_traceback(sessions, extractor_lock, db_path, pending_purchases, monkeypatch):
-    """Monetization: building the free preview (score/tier/strengths via
-    build_recommendations) is now the critical path a failure here must be
-    reported through, not render_html (which no longer runs synchronously
-    -- see test_html_report_is_free_no_longer_auto_sent)."""
+    """Monetization: building the free preview card (telegram_bot.preview_card)
+    is the critical path a failure here must be reported through, not
+    render_html (which no longer runs synchronously -- see
+    test_html_report_is_free_no_longer_auto_sent)."""
     monkeypatch.setattr(handlers, "run_analysis", AsyncMock(return_value=_fake_result(front_ok=True, profile_ok=True)))
-    monkeypatch.setattr(handlers, "build_recommendations", lambda result: (_ for _ in ()).throw(OSError("disk full -- internal detail")))
+    monkeypatch.setattr(handlers, "render_preview_card", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full -- internal detail")))
 
     front_arr = np.zeros((5, 5, 3), dtype=np.uint8)
     session = sessions.get_or_create(19)

@@ -4,6 +4,7 @@ button's callback_data is handled in handlers.py.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
@@ -37,7 +38,49 @@ PRICE_FULL_REPORT_RUB = 150
 # fixed PRICE_FULL_REPORT_RUB screenshot, see shop_keyboard's docstring).
 PRICE_FIRST_PURCHASE_RUB = 50
 
+
+@dataclass(frozen=True)
+class Pack:
+    """Prepaid bundle of full reports ("кредиты") -- the more a user buys,
+    the lower the per-report price. Prices live ONLY here, so changing a
+    bundle's price/size is a one-line edit; every label, discount
+    percentage and charged amount below derives from these values."""
+
+    pack_id: str  # goes into callback_data (buy:pack:<id>) -- keep short/ASCII
+    credits: int
+    price_rub: int
+
+
+PACKS: tuple[Pack, ...] = (
+    Pack("p3", credits=3, price_rub=349),
+    Pack("p5", credits=5, price_rub=549),
+    Pack("p10", credits=10, price_rub=990),
+)
+PACKS_BY_ID: dict[str, Pack] = {pack.pack_id: pack for pack in PACKS}
+
+
+def razbor_word(n: int) -> str:
+    """Russian plural of "разбор" for a count: 1 разбор, 2-4 разбора, 5+ разборов."""
+    if n % 10 == 1 and n % 100 != 11:
+        return "разбор"
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return "разбора"
+    return "разборов"
+
+
+def pack_savings_percent(pack: Pack) -> int:
+    """Discount vs. buying the same number of reports one by one at the
+    regular price."""
+    return round((1 - pack.price_rub / (pack.credits * PRICE_FULL_REPORT_RUB)) * 100)
+
+
+def pack_price_per_report(pack: Pack) -> int:
+    return round(pack.price_rub / pack.credits)
+
+
 CB_BUY_FULL_REPORT = "buy:full_report"
+CB_SHOW_PACKS = "shop:packs"
+CB_BUY_PACK_PREFIX = "buy:pack:"
 
 CB_CONSENT_AGREE = "consent:agree"
 
@@ -219,16 +262,24 @@ def history_entry_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-def free_preview_keyboard(price: int = PRICE_FULL_REPORT_RUB) -> InlineKeyboardMarkup:
-    """Shown directly under the free preview card (score + tier + blurred
-    category numbers, see handlers.py::_format_free_preview/preview_card.py)
-    -- the single upsell to the paid full HTML report. Same
-    CB_BUY_FULL_REPORT callback as shop_keyboard() below; cb_buy_full_report
-    doesn't need to know which screen the tap came from -- it independently
-    recomputes the same price via _price_for_user, this parameter only
-    controls what the BUTTON TEXT shows, never what's actually charged."""
+def free_preview_keyboard(price: int = PRICE_FULL_REPORT_RUB, credits: int = 0) -> InlineKeyboardMarkup:
+    """Shown directly under the free preview card (fully blurred, see
+    handlers.py::_format_free_preview/preview_card.py) -- the upsell to the
+    paid full report. Same CB_BUY_FULL_REPORT callback either way;
+    cb_buy_full_report independently decides whether to spend a prepaid
+    credit or start a real payment, and recomputes the price via
+    _price_for_user -- `price`/`credits` here only control what the BUTTON
+    TEXT shows, never what's actually charged or spent. The second row
+    leads to the prepaid bundles (better per-report price)."""
+    if credits > 0:
+        main_button = InlineKeyboardButton(
+            text=f"🔓 Открыть разбор (на балансе: {credits})", callback_data=CB_BUY_FULL_REPORT,
+        )
+    else:
+        main_button = InlineKeyboardButton(text=f"💳 Купить полный разбор — {price}₽", callback_data=CB_BUY_FULL_REPORT)
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"💳 Купить полный разбор — {price}₽", callback_data=CB_BUY_FULL_REPORT)],
+        [main_button],
+        [InlineKeyboardButton(text="📦 Пакеты разборов — выгоднее", callback_data=CB_SHOW_PACKS)],
     ])
 
 
@@ -237,10 +288,24 @@ def shop_keyboard() -> InlineKeyboardMarkup:
     an analysis (see handlers.py::_send_shop_screen), which is the whole
     point: Telegram's payment-provider verification form requires
     screenshots of a product+price+buy-button screen that doesn't depend on
-    first completing a flow."""
+    first completing a flow. The single-report button keeps the fixed
+    regular price (see PRICE_FIRST_PURCHASE_RUB's note); the second row
+    opens the prepaid bundles."""
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"💳 Купить — {PRICE_FULL_REPORT_RUB}₽", callback_data=CB_BUY_FULL_REPORT)],
+        [InlineKeyboardButton(text="📦 Пакеты разборов — выгоднее", callback_data=CB_SHOW_PACKS)],
     ])
+
+
+def packs_keyboard() -> InlineKeyboardMarkup:
+    """One button per Pack: size, total price and the discount vs. buying
+    singly -- "the more you buy, the bigger the saving" is the whole pitch,
+    so the percentage is on the button itself."""
+    rows = []
+    for pack in PACKS:
+        label = f"{pack.credits} {razbor_word(pack.credits)} — {pack.price_rub}₽  (−{pack_savings_percent(pack)}%)"
+        rows.append([InlineKeyboardButton(text=label, callback_data=f"{CB_BUY_PACK_PREFIX}{pack.pack_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def payment_link_keyboard(confirmation_url: str) -> InlineKeyboardMarkup:

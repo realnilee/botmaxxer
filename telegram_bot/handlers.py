@@ -12,7 +12,7 @@ import logging
 import math
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -30,6 +30,7 @@ from telegram_bot.history import AnalysisRecord
 from telegram_bot.keyboards import (
     CB_ADD_PROFILE,
     CB_BUY_FULL_REPORT,
+    CB_BUY_PACK_PREFIX,
     CB_CONSENT_AGREE,
     CB_CONTINUE_FRONT_ONLY,
     CB_DELETE_ALL_NO,
@@ -42,14 +43,18 @@ from telegram_bot.keyboards import (
     CB_RETRY,
     CB_SEX_FEMALE,
     CB_SEX_MALE,
+    CB_SHOW_PACKS,
     CB_START_ANALYSIS,
     MENU_COMPARE_TEXT,
     MENU_HELP_TEXT,
     MENU_HISTORY_TEXT,
     MENU_NEW_ANALYSIS_TEXT,
     MENU_SHOP_TEXT,
+    PACKS,
+    PACKS_BY_ID,
     PRICE_FIRST_PURCHASE_RUB,
     PRICE_FULL_REPORT_RUB,
+    Pack,
     cancel_keyboard,
     consent_keyboard,
     delete_all_confirm_keyboard,
@@ -59,7 +64,11 @@ from telegram_bot.keyboards import (
     history_entry_keyboard,
     history_list_keyboard,
     main_menu_keyboard,
+    pack_price_per_report,
+    pack_savings_percent,
+    packs_keyboard,
     payment_link_keyboard,
+    razbor_word,
     rejection_keyboard,
     resume_keyboard,
     sex_selection_keyboard,
@@ -368,22 +377,23 @@ RECOMMENDATIONS_PDF_CAPTION = "🎯 Рекомендации"
 # shown instead of the full HTML report -- see _format_free_preview and
 # _finalize. The full report (metrics, photo annotations, personalized
 # recommendations) is the paid product, see keyboards.PRICE_FULL_REPORT_RUB.
-FREE_PREVIEW_HEADER = "📊 Оценка готова"
-FREE_PREVIEW_STRENGTHS_HEADER = "💪 Сильные стороны:"
-FREE_PREVIEW_UPSELL_TEXT = (
-    "Это только начало разбора. В полном отчёте — все метрики лица с "
-    "аннотациями на твоём фото и персональные рекомендации."
+FREE_PREVIEW_HEADER = "🔒 Оценка готова — результат скрыт"
+# Sales copy under the fully blurred card. Deliberately contains NO score,
+# tier or strengths: the card's blur is the paywall, so anything printed
+# here would just leak the very thing being sold.
+FREE_PREVIEW_UNLOCK_TEXT = (
+    "Твой результат уже посчитан. Купи полный разбор, чтобы разблокировать:\n"
+    "• свой PSL-балл и тир\n"
+    "• оценку по Структуре, Гармонии и Подаче\n"
+    "• все метрики лица с аннотациями на твоём фото\n"
+    "• персональные рекомендации, что улучшить"
 )
-# Growth hack: shown instead of FREE_PREVIEW_UPSELL_TEXT when
-# _price_for_user says this user is still eligible for the first-purchase
-# discount (see keyboards.PRICE_FIRST_PURCHASE_RUB) -- {full} is filled in
-# at format time so a future price change to either constant doesn't need a
-# second edit here.
-FREE_PREVIEW_UPSELL_TEXT_DISCOUNTED = (
-    "Это только начало разбора. В полном отчёте — все метрики лица с "
-    "аннотациями на твоём фото и персональные рекомендации.\n\n"
-    "🎁 Первая покупка — {price}₽ вместо {full}₽, только сейчас."
-)
+# Shown when the buyer is still eligible for the first-purchase discount
+# (see keyboards.PRICE_FIRST_PURCHASE_RUB / _price_for_user); {full} is
+# filled in at format time so a price change needs no second edit here.
+FREE_PREVIEW_DISCOUNT_LINE = "🎁 Первая покупка — {price}₽ вместо {full}₽, только сейчас."
+FREE_PREVIEW_CREDITS_LINE = "💰 На твоём балансе: {credits} {word} — открой этот одним нажатием."
+FREE_PREVIEW_PACKS_LINE = "📦 Берёшь пакетом — каждый разбор дешевле, до −{percent}%."
 
 # Shown by /shop and the "💳 Магазин" menu button -- must work WITHOUT a
 # prior analysis (see _send_shop_screen), since this is also the screen
@@ -411,6 +421,24 @@ PENDING_PURCHASE_EXPIRED_TEXT = (
 )
 PAYMENT_LINK_TEXT = "Ссылка на оплату готова — после оплаты отчёт придёт сюда автоматически."
 PAYMENT_CREATION_FAILED_TEXT = "Не удалось создать платёж. Попробуй ещё раз через пару минут."
+
+# Prepaid bundles ("пакеты разборов") -- see keyboards.PACKS.
+CREDIT_SPENT_TEXT = "✅ Разбор открыт. Осталось на балансе: {left}."
+PACK_PAYMENT_LINK_TEXT = "Ссылка на оплату пакета готова — после оплаты баланс пополнится автоматически."
+PACK_PAID_TEXT = (
+    "✅ Оплата прошла — на баланс зачислено {credits} {word}.\n"
+    "Теперь на балансе: {balance}.\n\n"
+    "Пришли фото (📸 Новая оценка) — результат откроется одним нажатием, без оплаты."
+)
+PACK_PAID_UNLOCKING_TEXT = (
+    "✅ Оплата прошла — на баланс зачислено {credits} {word}.\n"
+    "Открываю твой разбор — 1 списан, осталось на балансе: {left}."
+)
+# Longest a pack payment is polled for after creation. Far longer than the
+# single-report flow's 20 min because a pack has no expiring AnalysisResult
+# to protect -- see history.pending_pack_payments and resume_pack_payment_polls
+# for what happens if the bot restarts mid-payment.
+PACK_PAYMENT_POLL_WINDOW = timedelta(minutes=60)
 
 # _poll_payment_and_deliver has no webhook to react to instantly (this bot
 # only does Telegram long polling, no HTTP server -- see
@@ -520,36 +548,18 @@ def _format_recommendations_summary(result: AnalysisResult, recommendations: Rec
     return "\n".join(lines)
 
 
-_FREE_PREVIEW_MAX_STRENGTHS = 3
-
-
-def _format_free_preview(result: AnalysisResult, recommendations: RecommendationResult, price: int = PRICE_FULL_REPORT_RUB) -> str:
-    """Monetization: what a user sees for free after an analysis --
-    score + PSL tier + up to _FREE_PREVIEW_MAX_STRENGTHS strengths, text
-    only, no file. Deliberately narrower than the old
-    _format_recommendations_summary (no priorities/weak points, no metric
-    scores) -- everything beyond this teaser is the paid HTML report (see
-    keyboards.PRICE_FULL_REPORT_RUB and free_preview_keyboard()).
-    recommendations.strengths is the SAME list/ranking the full report's
-    strengths section uses (cv_pipeline/recommendations.py), just capped
-    shorter and title-only (no description) here. `price` is display-only
-    (see _price_for_user) -- picks which upsell line to show, never what's
-    actually charged."""
-    score = result.psl.score_0_100 if result.psl is not None else None
-    tier = result.psl.tier_label if result.psl is not None else None
-    lines = [FREE_PREVIEW_HEADER, ""]
-    lines.append(f"Оценка: {score:.1f}/100" if score is not None else "Оценка: н/д")
-    lines.append(f"PSL: {_format_history_tier(tier)}")
-    if recommendations.strengths:
-        lines.append("")
-        lines.append(FREE_PREVIEW_STRENGTHS_HEADER)
-        for item in recommendations.strengths[:_FREE_PREVIEW_MAX_STRENGTHS]:
-            lines.append(f"• {item.title}")
-    lines.append("")
-    if price < PRICE_FULL_REPORT_RUB:
-        lines.append(FREE_PREVIEW_UPSELL_TEXT_DISCOUNTED.format(price=price, full=PRICE_FULL_REPORT_RUB))
+def _format_free_preview(price: int = PRICE_FULL_REPORT_RUB, credits: int = 0) -> str:
+    """Monetization: the caption under the blurred preview card -- pure
+    sales copy, no result data (see FREE_PREVIEW_UNLOCK_TEXT). `price` and
+    `credits` are display-only (see _price_for_user / history.get_credits):
+    they pick which offer line to show, never what's actually charged."""
+    lines = [FREE_PREVIEW_HEADER, "", FREE_PREVIEW_UNLOCK_TEXT, ""]
+    if credits > 0:
+        lines.append(FREE_PREVIEW_CREDITS_LINE.format(credits=credits, word=razbor_word(credits)))
     else:
-        lines.append(FREE_PREVIEW_UPSELL_TEXT)
+        if price < PRICE_FULL_REPORT_RUB:
+            lines.append(FREE_PREVIEW_DISCOUNT_LINE.format(price=price, full=PRICE_FULL_REPORT_RUB))
+        lines.append(FREE_PREVIEW_PACKS_LINE.format(percent=max(pack_savings_percent(p) for p in PACKS)))
     return "\n".join(lines)
 
 
@@ -852,6 +862,35 @@ async def cb_buy_full_report(callback: CallbackQuery, pending_purchases: Pending
             await callback.message.answer(REPORT_ERROR_TEXT)
         return
 
+    # Prepaid balance: a user holding credits (bought via a pack, see
+    # cb_buy_pack) opens the report by spending one -- no payment involved,
+    # so this also works with ЮKassa unconfigured. The credit is taken
+    # atomically BEFORE delivery and handed back if delivery can't happen,
+    # so a failure never costs the user a credit for nothing.
+    if history.get_credits(db_path, user_id) > 0:
+        if pending_purchases.peek(user_id) is None:
+            logger.info("user_id=%s event=credit_unlock_no_pending_analysis", user_id)
+            await callback.message.answer(PENDING_PURCHASE_EXPIRED_TEXT)
+            return
+        if history.consume_credit(db_path, user_id):
+            result = pending_purchases.pop_if_valid(user_id)
+            if result is None:
+                history.add_credits(db_path, user_id, 1)
+                await callback.message.answer(PENDING_PURCHASE_EXPIRED_TEXT)
+                return
+            try:
+                await _deliver_html_report_by_user_id(callback.bot, user_id, result)
+                logger.info("user_id=%s event=credit_report_delivered", user_id)
+                await callback.message.answer(
+                    CREDIT_SPENT_TEXT.format(left=history.get_credits(db_path, user_id)),
+                )
+            except Exception:
+                logger.exception("user_id=%s event=credit_report_failed", user_id)
+                history.add_credits(db_path, user_id, 1)
+                pending_purchases.put(user_id, result)
+                await callback.message.answer(REPORT_ERROR_TEXT)
+            return
+
     if not bot_config.YOOKASSA_SHOP_ID or not bot_config.YOOKASSA_SECRET_KEY:
         logger.info("user_id=%s event=buy_tapped_payments_not_yet_live", user_id)
         await callback.message.answer(PAYMENTS_COMING_SOON_TEXT)
@@ -942,6 +981,180 @@ async def _poll_payment_and_deliver(
             return
 
     logger.info("user_id=%s event=payment_poll_timed_out payment_id=%s", user_id, payment_id)
+
+
+def _packs_screen_text(credits: int) -> str:
+    lines = [
+        "📦 Пакеты разборов",
+        "",
+        "Чем больше берёшь — тем дешевле каждый разбор:",
+        "",
+        f"▫️ 1 разбор — {PRICE_FULL_REPORT_RUB}₽",
+    ]
+    for pack in PACKS:
+        lines.append(
+            f"▫️ {pack.credits} {razbor_word(pack.credits)} — {pack.price_rub}₽ "
+            f"({pack_price_per_report(pack)}₽/шт, −{pack_savings_percent(pack)}%)"
+        )
+    lines += [
+        "",
+        f"💰 На балансе: {credits} {razbor_word(credits)}",
+        "Разборы не сгорают — списывается по одному, когда открываешь результат.",
+    ]
+    return "\n".join(lines)
+
+
+@router.callback_query(F.data == CB_SHOW_PACKS)
+async def cb_show_packs(callback: CallbackQuery, db_path: Path) -> None:
+    await callback.answer()
+    user_id = callback.from_user.id
+    logger.info("user_id=%s event=packs_viewed", user_id)
+    await callback.message.answer(
+        _packs_screen_text(history.get_credits(db_path, user_id)), reply_markup=packs_keyboard(),
+    )
+
+
+@router.callback_query(F.data.startswith(CB_BUY_PACK_PREFIX))
+async def cb_buy_pack(callback: CallbackQuery, pending_purchases: PendingPurchaseStore, db_path: Path) -> None:
+    """Buying a prepaid bundle: same ЮKassa redirect flow as a single report,
+    but the payment is recorded in the DB first (history.pending_pack_payments)
+    so a bot restart while the buyer is on ЮKassa's page can't lose their
+    credits -- see resume_pack_payment_polls. The pack is looked up by id in
+    keyboards.PACKS_BY_ID; the price charged always comes from THERE, never
+    from anything in the callback_data."""
+    await callback.answer()
+    user_id = callback.from_user.id
+    pack = PACKS_BY_ID.get(callback.data[len(CB_BUY_PACK_PREFIX):])
+    if pack is None:
+        await callback.message.answer(INVALID_CALLBACK_TEXT)
+        return
+
+    if not bot_config.YOOKASSA_SHOP_ID or not bot_config.YOOKASSA_SECRET_KEY:
+        logger.info("user_id=%s event=pack_tapped_payments_not_yet_live", user_id)
+        await callback.message.answer(PAYMENTS_COMING_SOON_TEXT)
+        return
+
+    bot_user = await callback.bot.get_me()
+    try:
+        payment = await yookassa_client.create_payment(
+            shop_id=bot_config.YOOKASSA_SHOP_ID,
+            secret_key=bot_config.YOOKASSA_SECRET_KEY,
+            amount_rub=pack.price_rub,
+            description=f"Пакет: {pack.credits} {razbor_word(pack.credits)} — Botmaxxer",
+            return_url=f"https://t.me/{bot_user.username}",
+        )
+    except yookassa_client.YooKassaError:
+        logger.exception("user_id=%s event=pack_payment_creation_failed pack=%s", user_id, pack.pack_id)
+        await callback.message.answer(PAYMENT_CREATION_FAILED_TEXT)
+        return
+
+    if payment.confirmation_url is None:
+        logger.error("user_id=%s event=pack_payment_missing_confirmation_url payment_id=%s", user_id, payment.payment_id)
+        await callback.message.answer(PAYMENT_CREATION_FAILED_TEXT)
+        return
+
+    history.create_pending_pack_payment(
+        db_path, payment_id=payment.payment_id, telegram_user_id=user_id, pack_id=pack.pack_id,
+        credits=pack.credits, amount_rub=pack.price_rub,
+    )
+    logger.info(
+        "user_id=%s event=pack_payment_created payment_id=%s pack=%s amount_rub=%s",
+        user_id, payment.payment_id, pack.pack_id, pack.price_rub,
+    )
+    await callback.message.answer(
+        PACK_PAYMENT_LINK_TEXT, reply_markup=payment_link_keyboard(payment.confirmation_url),
+    )
+    asyncio.create_task(_poll_pack_payment(callback.bot, payment.payment_id, pending_purchases, db_path))
+
+
+async def _poll_pack_payment(
+    bot: Bot, payment_id: str, pending_purchases: PendingPurchaseStore, db_path: Path,
+) -> None:
+    """Background poller for ONE pack payment (see _poll_payment_and_deliver
+    for why polling and not a webhook). Ends on a final ЮKassa status or
+    after PACK_PAYMENT_POLL_WINDOW; a payment still unpaid then simply stays
+    'pending' in the DB and is picked up again by resume_pack_payment_polls
+    if the bot restarts within the resume window."""
+    deadline = asyncio.get_running_loop().time() + PACK_PAYMENT_POLL_WINDOW.total_seconds()
+    while asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(_PAYMENT_POLL_INTERVAL_SECONDS)
+        try:
+            status = await yookassa_client.get_payment_status(
+                shop_id=bot_config.YOOKASSA_SHOP_ID, secret_key=bot_config.YOOKASSA_SECRET_KEY, payment_id=payment_id,
+            )
+        except yookassa_client.YooKassaError:
+            logger.exception("event=pack_payment_status_check_failed payment_id=%s", payment_id)
+            continue
+
+        if status == "succeeded":
+            await _finish_pack_payment(bot, payment_id, pending_purchases, db_path)
+            return
+        if status == "canceled":
+            logger.info("event=pack_payment_canceled payment_id=%s", payment_id)
+            history.cancel_pending_pack_payment(db_path, payment_id)
+            return
+
+
+async def _finish_pack_payment(
+    bot: Bot, payment_id: str, pending_purchases: PendingPurchaseStore, db_path: Path,
+) -> None:
+    """Credits the buyer for a confirmed pack payment. Idempotent: the
+    claim (history.claim_pending_pack_payment) succeeds exactly once per
+    payment, so the original poller and a post-restart resume can both
+    reach this without double-crediting. If the buyer still has a fresh
+    analysis waiting, one credit is spent immediately and the report
+    delivered -- they just paid to see it, no second tap needed."""
+    claimed = history.claim_pending_pack_payment(db_path, payment_id)
+    if claimed is None:
+        return
+    user_id = claimed.telegram_user_id
+    history.record_purchase(db_path, user_id, amount_rub=claimed.amount_rub)
+    history.add_credits(db_path, user_id, claimed.credits)
+    logger.info(
+        "user_id=%s event=pack_payment_confirmed payment_id=%s credits=%s amount_rub=%s",
+        user_id, payment_id, claimed.credits, claimed.amount_rub,
+    )
+    word = razbor_word(claimed.credits)
+
+    result = pending_purchases.pop_if_valid(user_id)
+    if result is not None and history.consume_credit(db_path, user_id):
+        left = history.get_credits(db_path, user_id)
+        await bot.send_message(user_id, PACK_PAID_UNLOCKING_TEXT.format(credits=claimed.credits, word=word, left=left))
+        try:
+            await _deliver_html_report_by_user_id(bot, user_id, result)
+            logger.info("user_id=%s event=pack_report_delivered payment_id=%s", user_id, payment_id)
+        except Exception:
+            logger.exception("user_id=%s event=pack_report_failed payment_id=%s", user_id, payment_id)
+            history.add_credits(db_path, user_id, 1)
+            pending_purchases.put(user_id, result)
+            await bot.send_message(user_id, REPORT_ERROR_TEXT)
+        return
+
+    if result is not None:
+        pending_purchases.put(user_id, result)
+    balance = history.get_credits(db_path, user_id)
+    await bot.send_message(
+        user_id, PACK_PAID_TEXT.format(credits=claimed.credits, word=word, balance=f"{balance} {razbor_word(balance)}"),
+    )
+
+
+# How far back a still-pending pack payment is worth re-polling after a
+# restart -- ЮKassa expires an unpaid payment on its own, so anything older
+# than this is abandoned, not waiting.
+_PACK_RESUME_MAX_AGE_SECONDS = 3 * 3600.0
+
+
+def resume_pack_payment_polls(bot: Bot, pending_purchases: PendingPurchaseStore, db_path: Path) -> int:
+    """Called once at startup (bot.py): re-attaches a poller to every pack
+    payment still pending from before the restart, so a buyer who paid while
+    the bot was being redeployed still gets their credits. Returns how many
+    were resumed. No-op without ЮKassa credentials."""
+    if not bot_config.YOOKASSA_SHOP_ID or not bot_config.YOOKASSA_SECRET_KEY:
+        return 0
+    pending = history.list_pending_pack_payments(db_path, max_age_seconds=_PACK_RESUME_MAX_AGE_SECONDS)
+    for payment in pending:
+        asyncio.create_task(_poll_pack_payment(bot, payment.payment_id, pending_purchases, db_path))
+    return len(pending)
 
 
 async def _send_photo_instructions(chat: Message, user_id: int) -> None:
@@ -1648,15 +1861,15 @@ async def _finalize(
     # cb_buy_full_report) or via the legacy render_pdf/_send_report/
     # _send_html_report paths kept for history/tests.
     try:
-        recommendations = build_recommendations(result)
         bot_username = await _get_bot_username(chat.bot)
         price = _price_for_user(db_path, user_id)
+        credits = history.get_credits(db_path, user_id)
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:  # Phase 22: see _send_html_report's docstring
             card_path = Path(tmp_dir) / "preview.png"
             render_preview_card(result, front_image, bot_username, card_path, blurred=True)
             await chat.answer_photo(
-                FSInputFile(card_path), caption=_format_free_preview(result, recommendations, price),
-                reply_markup=free_preview_keyboard(price),
+                FSInputFile(card_path), caption=_format_free_preview(price, credits),
+                reply_markup=free_preview_keyboard(price, credits),
             )
         await _safe_edit(progress, PROGRESS_DONE)
         logger.info("user_id=%s event=free_preview_sent", user_id)
