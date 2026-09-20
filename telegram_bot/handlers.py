@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 import sqlite3
 import tempfile
 import time
@@ -709,9 +710,31 @@ async def _consent_or_sex_prompt(message: Message, sessions: SessionManager, db_
         await message.answer(CONSENT_TEXT, reply_markup=consent_keyboard())
 
 
+_SOURCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,40}")
+
+
+def _clean_source(raw: Optional[str]) -> Optional[str]:
+    """The payload of /start <payload> (a t.me/<bot>?start=<payload> link)
+    -- only short, plain tokens are kept; anything else (a user typing junk
+    after /start) is ignored rather than stored."""
+    if not raw:
+        return None
+    raw = raw.strip()
+    return raw if _SOURCE_PATTERN.fullmatch(raw) else None
+
+
 @router.message(CommandStart())
-async def cmd_start(message: Message, sessions: SessionManager, db_path: Path) -> None:
+async def cmd_start(
+    message: Message, sessions: SessionManager, db_path: Path, command: Optional[CommandObject] = None,
+) -> None:
     user_id = message.from_user.id
+    source = _clean_source(command.args if command is not None else None)
+    if source is not None:
+        try:
+            if history.record_source(db_path, user_id, source):
+                logger.info("user_id=%s event=start_source source=%s", user_id, source)
+        except Exception:
+            logger.exception("user_id=%s event=start_source_failed", user_id)  # never break /start over analytics
     session = sessions.get(user_id)
     if session is not None and session.front_image is not None:
         logger.info("user_id=%s event=start_resume_prompt", user_id)

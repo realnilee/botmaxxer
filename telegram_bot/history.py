@@ -57,6 +57,11 @@ CREATE TABLE IF NOT EXISTS user_credits (
     telegram_user_id INTEGER PRIMARY KEY,
     credits INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS user_sources (
+    telegram_user_id INTEGER PRIMARY KEY,
+    source TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS pending_pack_payments (
     payment_id TEXT PRIMARY KEY,
     telegram_user_id INTEGER NOT NULL,
@@ -539,5 +544,39 @@ def mark_pack_payment_refunded(db_path: Path, payment_id: str) -> bool:
                 (payment_id,),
             )
             return cursor.rowcount == 1
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Where a user came from: the payload of a t.me/<bot>?start=<source> link
+# (e.g. one per TikTok account/video). First touch wins -- a user who later
+# comes back through another link keeps the source that brought them in, so
+# purchases are credited to the channel that actually acquired them.
+# ---------------------------------------------------------------------------
+
+def record_source(db_path: Path, telegram_user_id: int, source: str) -> bool:
+    """True if this call stored the user's source, False if they already had
+    one."""
+    created_at = datetime.now(timezone.utc).isoformat()
+    conn = _connect(db_path)
+    try:
+        with conn:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO user_sources (telegram_user_id, source, created_at) VALUES (?, ?, ?)",
+                (telegram_user_id, source, created_at),
+            )
+            return cursor.rowcount == 1
+    finally:
+        conn.close()
+
+
+def get_source(db_path: Path, telegram_user_id: int) -> Optional[str]:
+    conn = _connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT source FROM user_sources WHERE telegram_user_id = ?", (telegram_user_id,),
+        ).fetchone()
+        return row["source"] if row is not None else None
     finally:
         conn.close()
