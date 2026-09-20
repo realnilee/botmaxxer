@@ -12,6 +12,7 @@ whole project has been trying to stop doing.
 """
 from __future__ import annotations
 
+from cv_pipeline.lang import t
 from cv_pipeline.metric_registry import REGISTRY
 from cv_pipeline.metric_types import Confidence, MetricDefinition, MetricResult, MetricStatus
 from cv_pipeline.scoring_types import Finding, FindingSeverity, FindingType
@@ -26,14 +27,20 @@ _STRENGTH_THRESHOLD = 70.0
 _WEAKNESS_THRESHOLD = 40.0
 
 _CONFIDENCE_NOTE_RU = {
-    Confidence.HIGH: "высокая уверенность измерения",
-    Confidence.MEDIUM: "средняя уверенность измерения",
-    Confidence.LOW: "низкая уверенность измерения",
+    Confidence.HIGH: t("высокая уверенность измерения", "high measurement confidence"),
+    Confidence.MEDIUM: t("средняя уверенность измерения", "medium measurement confidence"),
+    Confidence.LOW: t("низкая уверенность измерения", "low measurement confidence"),
 }
 
 _STATUS_CONFIDENCE_OVERRIDE_RU = {
-    MetricStatus.OCCLUDED: "низкая уверенность: часть лица перекрыта (борода/волосы)",
-    MetricStatus.LOW_CONFIDENCE: "низкая уверенность из-за качества фото или ракурса",
+    MetricStatus.OCCLUDED: t(
+        "низкая уверенность: часть лица перекрыта (борода/волосы)",
+        "low confidence: part of the face is covered (beard/hair)",
+    ),
+    MetricStatus.LOW_CONFIDENCE: t(
+        "низкая уверенность из-за качества фото или ракурса",
+        "low confidence due to photo quality or angle",
+    ),
 }
 
 

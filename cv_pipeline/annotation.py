@@ -41,6 +41,7 @@ from cv_pipeline.landmarks import FACE_OVAL_INDICES
 from cv_pipeline.metric_registry import REGISTRY, brow_top_field, metric_correlation_pairs
 from cv_pipeline.metric_types import Confidence, MetricDefinition, MetricResult, MetricStatus
 from cv_pipeline.presentation_types import Annotation, AnnotationPoint
+from cv_pipeline.lang import IS_EN
 from cv_pipeline.reference_points import FaceReferencePoints
 
 # Phase 23 (docs/06_face_engine_redesign.md sec.33): human-readable anatomical
@@ -72,6 +73,10 @@ _POINT_LABEL_RU: dict[str, str] = {
     "lip_seam_center": "Линия смыкания губ",
     "oval_top": "Верхняя точка лица", "oval_left": "Левый край лица", "oval_right": "Правый край лица",
 }
+
+
+if IS_EN:
+    from cv_pipeline.metric_texts_en import POINT_LABEL_EN as _POINT_LABEL_RU  # noqa: F811 -- English twin, same keys
 
 
 def _label_ru(name: str) -> str:

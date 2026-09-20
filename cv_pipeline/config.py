@@ -17,6 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from cv_pipeline.metric_types import Confidence, Sex
+from cv_pipeline.lang import t as _tr
 
 ANALYSIS_ENGINE_VERSION = "2.2.0-phase3.75"  # measurement engine -- Phase 4 (scoring) makes NO measurement-layer changes, so this does not bump
 SCORING_MODEL_VERSION = "1.0.0"  # Phase 4: hierarchical Structural/Harmony/Presentation aggregation, anti-double-counting, PSL score/tier, potential score -- first real scoring model (was "0.1.0-unreleased" placeholder)
@@ -177,17 +178,21 @@ PSL_TIERS_FEMALE: tuple[PSLTier, ...] = (
 # passing one (e.g. LOW would still fall back here, same as before).
 PSL_TIERS_NEUTRAL: tuple[PSLTier, ...] = tuple(PSLTier(t.label, t.min_score, "") for t in PSL_TIERS)
 
-PSL_DISCLAIMER_RU = (
+PSL_DISCLAIMER_RU = _tr(
     "PSL-style классификация — внутренняя продуктовая методика этой системы, "
-    "не научный или клинический стандарт."
+    "не научный или клинический стандарт.",
+    "The PSL-style classification is this system’s internal product methodology, "
+    "not a scientific or clinical standard.",
 )
 # Phase 27: separate disclaimer for when a community (Chad/Stacy-style) label
 # IS shown, to also flag that per-sex NUMERIC thresholds are not yet
 # separately calibrated (architecture-only this phase) -- must always be
 # shown alongside PSL_DISCLAIMER_RU, never instead of it.
-PSL_SEX_AWARE_DISCLAIMER_RU = (
+PSL_SEX_AWARE_DISCLAIMER_RU = _tr(
     "Терминология уровня учитывает определённый пол, но числовые границы шкалы пока общие для всех — "
-    "отдельная калибровка по полу ещё не проведена."
+    "отдельная калибровка по полу ещё не проведена.",
+    "The tier terminology takes the selected sex into account, but the numeric boundaries of the scale are "
+    "still shared by everyone — a separate calibration by sex has not been done yet.",
 )
 
 

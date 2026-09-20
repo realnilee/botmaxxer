@@ -32,6 +32,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
+from cv_pipeline.lang import t
 from cv_pipeline.presentation_types import AnalysisResult, MetricPresentation
 from cv_pipeline.scoring_types import Finding
 
@@ -46,14 +47,23 @@ KIND_STRENGTH = "strength"
 # already computed by interpretation.py from normalized_score distance to
 # its strength/weakness threshold -- not re-derived here.
 _PRIORITY_SEVERITY_TEXT_RU = {
-    "high": "Зона повышенного внимания — показатель заметно ниже остальных.",
-    "medium": "Есть пространство для улучшения этого показателя.",
-    "low": "Показатель немного ниже остальных — есть пространство для роста.",
+    "high": t(
+        "Зона повышенного внимания — показатель заметно ниже остальных.",
+        "Area of increased attention — this score is noticeably lower than the others.",
+    ),
+    "medium": t("Есть пространство для улучшения этого показателя.", "There is room to improve this metric."),
+    "low": t(
+        "Показатель немного ниже остальных — есть пространство для роста.",
+        "This score is slightly lower than the others — there is room to grow.",
+    ),
 }
 _STRENGTH_SEVERITY_TEXT_RU = {
-    "high": "Одна из сильных сторон — показатель заметно выше остальных.",
-    "medium": "Сильная сторона — показатель выше среднего уровня.",
-    "low": "Показатель немного выше остальных.",
+    "high": t(
+        "Одна из сильных сторон — показатель заметно выше остальных.",
+        "One of your strengths — this score is noticeably higher than the others.",
+    ),
+    "medium": t("Сильная сторона — показатель выше среднего уровня.", "A strength — this score is above average."),
+    "low": t("Показатель немного выше остальных.", "This score is slightly higher than the others."),
 }
 
 

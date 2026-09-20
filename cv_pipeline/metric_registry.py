@@ -27,6 +27,7 @@ import numpy as np
 
 from cv_pipeline.config import CONFIDENCE_WEIGHT
 from cv_pipeline.geometry import angle_at_vertex, distance
+from cv_pipeline.lang import IS_EN, t
 from cv_pipeline.metric_types import (
     Confidence,
     MetricDefinition,
@@ -975,6 +976,32 @@ REGISTRY: tuple[MetricDefinition, ...] = (
 )
 
 
+def _translate_registry(registry: tuple[MetricDefinition, ...]) -> tuple[MetricDefinition, ...]:
+    """English bot only: swap each metric's display name and plain-language
+    description for its English twin (cv_pipeline/metric_texts_en.py). The
+    Russian originals above stay untouched, and a metric with no English
+    entry fails loudly at import instead of silently shipping Russian text
+    inside an English report."""
+    if not IS_EN:
+        return registry
+    import dataclasses
+
+    from cv_pipeline.metric_texts_en import METRIC_TEXT_EN
+
+    translated = []
+    for definition in registry:
+        if definition.metric_id not in METRIC_TEXT_EN:
+            raise RuntimeError(f"metric_texts_en.METRIC_TEXT_EN has no entry for metric {definition.metric_id!r}")
+        label, description = METRIC_TEXT_EN[definition.metric_id]
+        translated.append(dataclasses.replace(
+            definition, label_ru=label,
+            user_facing_description=description if description is not None else definition.user_facing_description,
+        ))
+    return tuple(translated)
+
+
+REGISTRY = _translate_registry(REGISTRY)
+
 # ---------------------------------------------------------------------------
 # Evaluation engine
 # ---------------------------------------------------------------------------
@@ -1037,8 +1064,12 @@ def evaluate_metric(
     if definition.max_yaw_degrees is not None and yaw_degrees is not None and abs(yaw_degrees) > definition.max_yaw_degrees:
         return _unresolved(
             definition, MetricStatus.NOT_APPLICABLE,
-            f"yaw {yaw_degrees:.1f}° превышает собственный допуск метрики ({definition.max_yaw_degrees}°), "
-            f"даже если фото прошло общий angle-bucket gate",
+            t(
+                f"yaw {yaw_degrees:.1f}° превышает собственный допуск метрики ({definition.max_yaw_degrees}°), "
+                f"даже если фото прошло общий angle-bucket gate",
+                f"yaw {yaw_degrees:.1f}° exceeds this metric's own tolerance ({definition.max_yaw_degrees}°), "
+                f"even though the photo passed the general angle-bucket gate",
+            ),
         )
 
     missing = [d for d in definition.dependencies if not _dependency_available(points, d)]
@@ -1052,15 +1083,15 @@ def evaluate_metric(
 
     reasons: list[tuple[int, MetricStatus, str]] = []
     if definition.requires_no_facial_hair and has_facial_hair:
-        reasons.append((_OCCLUDED_PRIORITY, MetricStatus.OCCLUDED, "контур челюсти/подбородка перекрыт волосами"))
+        reasons.append((_OCCLUDED_PRIORITY, MetricStatus.OCCLUDED, t("контур челюсти/подбородка перекрыт волосами", "the jaw/chin contour is covered by hair")))
     if definition.experimental:
-        reasons.append((_EXPERIMENTAL_PRIORITY, MetricStatus.EXPERIMENTAL, "метод измерения ещё не валидирован на широком наборе фото"))
+        reasons.append((_EXPERIMENTAL_PRIORITY, MetricStatus.EXPERIMENTAL, t("метод измерения ещё не валидирован на широком наборе фото", "the measurement method has not yet been validated on a wide set of photos")))
     if quality_margin is not None and quality_margin < 0.3:
-        reasons.append((_DEGRADED_PRIORITY, MetricStatus.LOW_CONFIDENCE, f"фото близко к порогу качества (margin={quality_margin:.2f})"))
+        reasons.append((_DEGRADED_PRIORITY, MetricStatus.LOW_CONFIDENCE, t(f"фото близко к порогу качества (margin={quality_margin:.2f})", f"the photo is close to the quality threshold (margin={quality_margin:.2f})")))
     if abs(roll_degrees) > 10.0:
-        reasons.append((_DEGRADED_PRIORITY, MetricStatus.LOW_CONFIDENCE, f"сильный наклон головы до коррекции ({roll_degrees:.1f}°)"))
+        reasons.append((_DEGRADED_PRIORITY, MetricStatus.LOW_CONFIDENCE, t(f"сильный наклон головы до коррекции ({roll_degrees:.1f}°)", f"strong head tilt before correction ({roll_degrees:.1f}°)")))
     if profile_tilt_degrees is not None and abs(profile_tilt_degrees) > profile_tilt_confidence_threshold:
-        reasons.append((_DEGRADED_PRIORITY, MetricStatus.LOW_CONFIDENCE, f"силуэт профиля выглядит наклонённым (~{profile_tilt_degrees:.1f}°), коррекция не применяется (см. Phase 3.75)"))
+        reasons.append((_DEGRADED_PRIORITY, MetricStatus.LOW_CONFIDENCE, t(f"силуэт профиля выглядит наклонённым (~{profile_tilt_degrees:.1f}°), коррекция не применяется (см. Phase 3.75)", f"the profile silhouette looks tilted (~{profile_tilt_degrees:.1f}°), no correction is applied")))
 
     confidence = [Confidence.HIGH, Confidence.MEDIUM, Confidence.LOW][min(len(reasons), 2)]
     status = max(reasons, key=lambda r: r[0])[1] if reasons else MetricStatus.OK

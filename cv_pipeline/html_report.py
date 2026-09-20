@@ -34,6 +34,7 @@ import html
 import math
 from typing import Callable, Optional
 
+from cv_pipeline.lang import IS_EN, t
 from cv_pipeline.presentation_types import Annotation, AnalysisResult, AnnotationPoint, EmbeddedImage, MetricPresentation
 from cv_pipeline.recommendations import RecommendationItem, RecommendationResult, generate_recommendations
 from cv_pipeline.ru_labels import psl_tier_label_ru
@@ -405,7 +406,7 @@ def _finding_display_text(finding: Finding, metric: Optional[MetricPresentation]
     if metric is not None:
         title = metric.display_name
     else:
-        title = finding.metric_id.replace("_", " ").strip().capitalize() or "Показатель"
+        title = finding.metric_id.replace("_", " ").strip().capitalize() or t("Показатель", "Metric")
 
     if finding.type == "weakness":
         sentence = _FINDING_WEAKNESS_TEXT_RU.get(finding.severity, _FINDING_TEXT_FALLBACK_RU)
@@ -428,7 +429,7 @@ def _render_findings(result: AnalysisResult) -> str:
     rows = []
     for f in result.findings:
         title, description = _finding_display_text(f, metrics_by_id.get(f.metric_id))
-        type_label = _FINDING_TYPE_LABEL_RU.get(f.type, "Показатель")
+        type_label = _FINDING_TYPE_LABEL_RU.get(f.type, t("Показатель", "Metric"))
         rows.append(f"""
     <li class="finding finding-{_esc(f.type)} severity-{_esc(f.severity)}">
       <span class="finding-type-badge">{_esc(type_label)}</span>
@@ -582,7 +583,11 @@ def _translate_warning(text: str) -> str:
         reject_prefix = f"{view_key} photo was rejected at stage '"
         if text.startswith(reject_prefix):
             stage, _, reasons = text[len(reject_prefix):].partition("': ")
-            return f"{view_label}: фото отклонено на этапе «{_REJECTION_STAGE_LABEL_RU.get(stage, stage)}» — {reasons}"
+            stage_label = _REJECTION_STAGE_LABEL_RU.get(stage, stage)
+            return t(
+                f"{view_label}: фото отклонено на этапе «{stage_label}» — {reasons}",
+                f"{view_label}: photo rejected at stage “{stage_label}” — {reasons}",
+            )
     return text
 
 
@@ -965,3 +970,15 @@ def _render_experimental_metrics(result: AnalysisResult, annotations_by_id: dict
   <div class="card-grid">{cards}</div>
 </section>
 """
+
+
+# The English report: swap the lookup tables above and localize the finished
+# document -- see cv_pipeline/html_report_en.py. No-op for the Russian bot.
+if IS_EN:
+    from cv_pipeline import html_report_en as _html_report_en
+
+    _html_report_en.apply_overrides(globals())
+    _build_html_ru = build_html
+
+    def build_html(result: AnalysisResult) -> str:  # noqa: F811 -- deliberate wrapper of the function above
+        return _html_report_en.localize_html(_build_html_ru(result))

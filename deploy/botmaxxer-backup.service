@@ -4,7 +4,9 @@ Description=Botmaxxer daily SQLite backup (one-shot, triggered by botmaxxer-back
 [Service]
 Type=oneshot
 User=botmaxxer
-Environment=DATABASE_PATH=/opt/botmaxxer/data/analyses.sqlite3
+# Both bots' databases (Russian and English). A database that doesn't exist
+# yet is skipped -- see deploy/backup_db.sh.
+Environment="DATABASE_PATHS=/opt/botmaxxer/data/analyses.sqlite3 /opt/botmaxxer/data/analyses_en.sqlite3"
 Environment=BACKUP_DIR=/opt/botmaxxer/backups
 Environment=BACKUP_KEEP_DAYS=14
 ExecStart=/opt/botmaxxer/deploy/backup_db.sh

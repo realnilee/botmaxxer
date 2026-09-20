@@ -1,0 +1,30 @@
+[Unit]
+Description=Face Verdict Telegram bot (English, same code as botmaxxer.service)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Same checkout and virtualenv as the Russian bot (one `git pull` updates
+# both) -- what makes this a different bot is ONLY its own environment file:
+# its own token, BOT_LANG=en, its own database, Telegram Stars payments.
+User=botmaxxer
+WorkingDirectory=/opt/botmaxxer
+EnvironmentFile=/opt/botmaxxer/.env.en
+ExecStart=/opt/botmaxxer/.venv/bin/python -m telegram_bot.bot
+
+Restart=always
+RestartSec=5
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=botmaxxer-en
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/botmaxxer/data
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
