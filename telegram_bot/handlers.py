@@ -22,6 +22,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardMarkup, Message
 
 from cv_pipeline.landmarks import FaceLandmarkExtractor
+from cv_pipeline.lang import IS_EN, t
 from cv_pipeline.presentation_types import AnalysisResult, PhotoMetadata
 from cv_pipeline.recommendations import RecommendationResult
 from telegram_bot.comparison import ComparisonResult
@@ -45,6 +46,7 @@ from telegram_bot.keyboards import (
     CB_SEX_MALE,
     CB_SHOW_PACKS,
     CB_START_ANALYSIS,
+    CURRENCY,
     MENU_COMPARE_TEXT,
     MENU_HELP_TEXT,
     MENU_HISTORY_TEXT,
@@ -162,7 +164,7 @@ async def _message_rate_limit_middleware(handler, message: Message, data: dict):
             return None
     return await handler(message, data)
 
-SUPPORT_USERNAME = "@realnileee"
+SUPPORT_USERNAME = bot_config.SUPPORT_USERNAME
 SUPPORT_LINE = f"🆘 Поддержка: {SUPPORT_USERNAME}\nЕсли что-то не работает или есть вопросы — напиши в поддержку."
 
 START_TEXT = (
@@ -268,7 +270,9 @@ WAITING_FOR_FRONT_HINT = "Отправь фотографию лица анфа�
 # first photo prompt -- not repeated on /resume (see _prompt_for_state,
 # which deliberately does NOT re-show it) since a returning user already
 # saw it once in this same session.
-PHOTO_INSTRUCTIONS_IMAGE = Path(__file__).resolve().parent.parent / "media" / "photo_instructions.png"
+PHOTO_INSTRUCTIONS_IMAGE = (
+    Path(__file__).resolve().parent.parent / "media" / t("photo_instructions.png", "photo_instructions_en.png")
+)
 PHOTO_INSTRUCTIONS_CAPTION = (
     "📸 Как правильно сфотографироваться\n\n"
     "Анфас:\n"
@@ -405,24 +409,38 @@ def _price_list_lines() -> list[str]:
     shared by the shop screen and /terms so the two can never disagree (a
     payment processor's moderator compares them)."""
     lines = [
-        f"▫️ 1 разбор — {PRICE_FULL_REPORT_RUB}₽",
-        f"▫️ Первая покупка — {PRICE_FIRST_PURCHASE_RUB}₽ (один раз, для новых покупателей)",
+        t(f"▫️ 1 разбор — {PRICE_FULL_REPORT_RUB}₽", f"▫️ 1 report — {PRICE_FULL_REPORT_RUB}{CURRENCY}"),
+        t(
+            f"▫️ Первая покупка — {PRICE_FIRST_PURCHASE_RUB}₽ (один раз, для новых покупателей)",
+            f"▫️ First purchase — {PRICE_FIRST_PURCHASE_RUB}{CURRENCY} (once, for new buyers)",
+        ),
     ]
     for pack in PACKS:
-        lines.append(
+        lines.append(t(
             f"▫️ {pack.credits} {razbor_word(pack.credits)} — {pack.price_rub}₽ "
-            f"({pack_price_per_report(pack)}₽/шт, −{pack_savings_percent(pack)}%)"
-        )
+            f"({pack_price_per_report(pack)}₽/шт, −{pack_savings_percent(pack)}%)",
+            f"▫️ {pack.credits} {razbor_word(pack.credits)} — {pack.price_rub}{CURRENCY} "
+            f"({pack_price_per_report(pack)}{CURRENCY} each, −{pack_savings_percent(pack)}%)",
+        ))
     return lines
 
 
 SHOP_SCREEN_TEXT = (
-    "💳 Botmaxxer — AI-анализ лица\n\n"
-    "Полный разбор внешности по фото: подробные метрики лица, аннотации "
-    "прямо на твоём фото и персональные рекомендации. Отчёт приходит в чат "
-    "сразу после оплаты.\n\n"
-    "Стоимость:\n" + "\n".join(_price_list_lines()) + "\n\n"
-    "📄 Условия, возврат и реквизиты — /terms"
+    t(
+        "💳 Botmaxxer — AI-анализ лица\n\n"
+        "Полный разбор внешности по фото: подробные метрики лица, аннотации "
+        "прямо на твоём фото и персональные рекомендации. Отчёт приходит в чат "
+        "сразу после оплаты.\n\n"
+        "Стоимость:\n",
+        "💳 Face Verdict — AI face rating\n\n"
+        "A full breakdown of your face from a photo: detailed metrics, annotations "
+        "drawn on your own photo and personalized recommendations. The report "
+        "arrives in this chat right after payment.\n\n"
+        "Prices:\n",
+    )
+    + "\n".join(_price_list_lines())
+    + "\n\n"
+    + t("📄 Условия, возврат и реквизиты — /terms", "📄 Terms, refunds and seller details — /terms")
 )
 
 # Shown when YOOKASSA_SHOP_ID/YOOKASSA_SECRET_KEY are unset (see
@@ -477,7 +495,7 @@ def _format_history_saved_at(created_at_iso: str) -> str:
         dt = datetime.fromisoformat(created_at_iso)
     except ValueError:
         return created_at_iso
-    return dt.strftime("%d.%m.%Y — %H:%M")
+    return dt.strftime(t("%d.%m.%Y — %H:%M", "%Y-%m-%d — %H:%M"))
 
 
 def _pluralize_ru(n: int, one: str, few: str, many: str) -> str:
@@ -500,18 +518,18 @@ def _format_history_tier(psl_tier: Optional[str]) -> str:
 
 
 def _format_history_score(overall_score: Optional[float]) -> str:
-    return f"{overall_score:.1f}/100" if overall_score is not None else "н/д"
+    return f"{overall_score:.1f}/100" if overall_score is not None else t("н/д", "n/a")
 
 
 def _format_history_page_text(records: list[AnalysisRecord], total: int, page: int) -> str:
-    noun = _pluralize_ru(total, "оценка", "оценки", "оценок")
-    lines = [f"📚 Мои оценки\n\nУ тебя сохранено: {total} {noun}."]
+    noun = t(_pluralize_ru(total, "оценка", "оценки", "оценок"), "rating" if total == 1 else "ratings")
+    lines = [t(f"📚 Мои оценки\n\nУ тебя сохранено: {total} {noun}.", f"📚 My ratings\n\nSaved: {total} {noun}.")]
     start_index = page * HISTORY_PAGE_SIZE
     for offset, record in enumerate(records, start=1):
         n = start_index + offset
         lines.append(
             f"\n{n}. {_format_history_saved_at(record.created_at)}\n"
-            f"   Оценка: {_format_history_score(record.overall_score)}\n"
+            f"   {t('Оценка', 'Score')}: {_format_history_score(record.overall_score)}\n"
             f"   PSL: {_format_history_tier(record.psl_tier)}"
         )
     return "\n".join(lines)
@@ -524,35 +542,47 @@ def _format_compare_select_text(records: list[AnalysisRecord], page: int, header
         n = start_index + offset
         lines.append(
             f"\n{n}. {_format_history_saved_at(record.created_at)} — "
-            f"Оценка {_format_history_score(record.overall_score)} — PSL {_format_history_tier(record.psl_tier)}"
+            f"{t('Оценка', 'Score')} {_format_history_score(record.overall_score)} — PSL {_format_history_tier(record.psl_tier)}"
         )
     return "\n".join(lines)
 
 
 def _format_comparison_summary(comparison: ComparisonResult) -> str:
     if comparison.old_score is not None and comparison.new_score is not None:
-        score_block = (
+        score_block = t(
             f"Оценка:\n{comparison.old_score:.1f} → {comparison.new_score:.1f}\n"
-            f"Изменение оценки: {comparison.score_delta:+.1f}"
+            f"Изменение оценки: {comparison.score_delta:+.1f}",
+            f"Score:\n{comparison.old_score:.1f} → {comparison.new_score:.1f}\n"
+            f"Score change: {comparison.score_delta:+.1f}",
         )
     else:
-        score_block = "Оценка: недостаточно данных для сравнения"
+        score_block = t("Оценка: недостаточно данных для сравнения", "Score: not enough data to compare")
     psl_block = f"PSL:\n{_format_history_tier(comparison.old_psl_tier)} → {_format_history_tier(comparison.new_psl_tier)}"
-    counts_block = (
+    counts_block = t(
         f"Показателей улучшилось: {comparison.improved_count}\n"
         f"Без изменений: {comparison.unchanged_count}\n"
-        f"Ухудшилось: {comparison.worsened_count}"
+        f"Ухудшилось: {comparison.worsened_count}",
+        f"Metrics improved: {comparison.improved_count}\n"
+        f"Unchanged: {comparison.unchanged_count}\n"
+        f"Got worse: {comparison.worsened_count}",
     )
     if comparison.unavailable_count:
-        counts_block += f"\nНедоступно для сравнения: {comparison.unavailable_count}"
-    return f"📊 Сравнение готово\n\n{score_block}\n\n{psl_block}\n\n{counts_block}\n\nФормирую подробный отчёт..."
+        counts_block += t(
+            f"\nНедоступно для сравнения: {comparison.unavailable_count}",
+            f"\nNot available for comparison: {comparison.unavailable_count}",
+        )
+    return t(
+        f"📊 Сравнение готово\n\n{score_block}\n\n{psl_block}\n\n{counts_block}\n\nФормирую подробный отчёт...",
+        f"📊 Comparison ready\n\n{score_block}\n\n{psl_block}\n\n{counts_block}\n\nBuilding the detailed report...",
+    )
 
 
 def _format_recommendations_summary(result: AnalysisResult, recommendations: RecommendationResult) -> str:
     score = result.psl.score_0_100 if result.psl is not None else None
     tier = result.psl.tier_label if result.psl is not None else None
     lines = [RECOMMENDATIONS_HEADER, ""]
-    lines.append(f"Оценка: {score:.1f}/100" if score is not None else "Оценка: н/д")
+    score_label = t("Оценка", "Score")
+    lines.append(f"{score_label}: {score:.1f}/100" if score is not None else f"{score_label}: {t('н/д', 'n/a')}")
     lines.append(f"PSL: {_format_history_tier(tier)}")
     if recommendations.priorities:
         lines.append("")
@@ -729,24 +759,36 @@ def _terms_text() -> str:
     processor checks on the connected resource before activating a shop.
     Seller requisites come from env (config.SELLER_*) and any that are unset
     are omitted rather than shown as a placeholder."""
-    seller = ["📄 Условия оказания услуг", "", "Исполнитель:"]
+    seller = [t("📄 Условия оказания услуг", "📄 Terms of service"), "", t("Исполнитель:", "Seller:")]
     if bot_config.SELLER_NAME:
-        seller.append(f"{bot_config.SELLER_NAME}, самозанятый (плательщик налога на профессиональный доход)")
+        seller.append(t(
+            f"{bot_config.SELLER_NAME}, самозанятый (плательщик налога на профессиональный доход)",
+            f"{bot_config.SELLER_NAME}, self-employed individual (Russia)",
+        ))
     if bot_config.SELLER_INN:
-        seller.append(f"ИНН: {bot_config.SELLER_INN}")
+        seller.append(t(f"ИНН: {bot_config.SELLER_INN}", f"Tax ID (INN): {bot_config.SELLER_INN}"))
     if bot_config.SELLER_EMAIL:
         seller.append(f"E-mail: {bot_config.SELLER_EMAIL}")
-    seller.append(f"Поддержка в Telegram: {SUPPORT_USERNAME}")
+    seller.append(t(f"Поддержка в Telegram: {SUPPORT_USERNAME}", f"Support on Telegram: {SUPPORT_USERNAME}"))
 
     sections = [
         "\n".join(seller),
-        "Услуга:\nAI-анализ лица по фотографии: итоговая оценка, разбор по категориям, метрики с аннотациями на "
-        "фото и рекомендации. Результат носит развлекательный характер и не является медицинской или научной оценкой.",
-        "Стоимость (цены в рублях):\n" + "\n".join(_price_list_lines()),
-        "Оплата и получение:\nОплата банковской картой на защищённой странице платёжного сервиса. Полный отчёт "
-        "(изображение и HTML-файл) отправляется в этот чат автоматически сразу после подтверждения оплаты.",
+        t(
+            "Услуга:\nAI-анализ лица по фотографии: итоговая оценка, разбор по категориям, метрики с аннотациями на "
+            "фото и рекомендации. Результат носит развлекательный характер и не является медицинской или научной оценкой.",
+            "Service:\nAI face analysis from a photo: an overall score, a breakdown by category, metrics annotated on "
+            "your photo and recommendations. The result is for entertainment and is not a medical or scientific "
+            "assessment.",
+        ),
+        t("Стоимость (цены в рублях):\n", f"Prices (in Telegram Stars, {CURRENCY}):\n") + "\n".join(_price_list_lines()),
+        t(
+            "Оплата и получение:\nОплата банковской картой на защищённой странице платёжного сервиса. Полный отчёт "
+            "(изображение и HTML-файл) отправляется в этот чат автоматически сразу после подтверждения оплаты.",
+            "Payment and delivery:\nPayment is made in Telegram Stars inside this chat. The full report (an image "
+            "and an HTML file) is sent to this chat automatically right after the payment is confirmed.",
+        ),
         TERMS_REFUND_TEXT,
-        "Персональные данные и удаление истории — /privacy.",
+        t("Персональные данные и удаление истории — /privacy.", "Personal data and deleting your history — /privacy."),
     ]
     return "\n\n".join(sections)
 
@@ -974,7 +1016,7 @@ async def cb_buy_full_report(callback: CallbackQuery, pending_purchases: Pending
             shop_id=bot_config.YOOKASSA_SHOP_ID,
             secret_key=bot_config.YOOKASSA_SECRET_KEY,
             amount_rub=price,
-            description="Полный разбор внешности — Botmaxxer",
+            description=t("Полный разбор внешности — Botmaxxer", "Full face report — Face Verdict"),
             return_url=return_url,
         )
     except yookassa_client.YooKassaError:
@@ -1049,22 +1091,20 @@ async def _poll_payment_and_deliver(
 
 
 def _packs_screen_text(credits: int) -> str:
+    price_lines = _price_list_lines()  # [single, first-purchase, *packs]
     lines = [
-        "📦 Пакеты разборов",
+        t("📦 Пакеты разборов", "📦 Report bundles"),
         "",
-        "Чем больше берёшь — тем дешевле каждый разбор:",
+        t("Чем больше берёшь — тем дешевле каждый разбор:", "The more you buy, the cheaper each report:"),
         "",
-        f"▫️ 1 разбор — {PRICE_FULL_REPORT_RUB}₽",
-    ]
-    for pack in PACKS:
-        lines.append(
-            f"▫️ {pack.credits} {razbor_word(pack.credits)} — {pack.price_rub}₽ "
-            f"({pack_price_per_report(pack)}₽/шт, −{pack_savings_percent(pack)}%)"
-        )
-    lines += [
+        *price_lines[:1],
+        *price_lines[2:],
         "",
-        f"💰 На балансе: {credits} {razbor_word(credits)}",
-        "Разборы не сгорают — списывается по одному, когда открываешь результат.",
+        t(f"💰 На балансе: {credits} {razbor_word(credits)}", f"💰 Balance: {credits} {razbor_word(credits)}"),
+        t(
+            "Разборы не сгорают — списывается по одному, когда открываешь результат.",
+            "Reports never expire — one is spent each time you unlock a result.",
+        ),
     ]
     return "\n".join(lines)
 
@@ -1105,7 +1145,10 @@ async def cb_buy_pack(callback: CallbackQuery, pending_purchases: PendingPurchas
             shop_id=bot_config.YOOKASSA_SHOP_ID,
             secret_key=bot_config.YOOKASSA_SECRET_KEY,
             amount_rub=pack.price_rub,
-            description=f"Пакет: {pack.credits} {razbor_word(pack.credits)} — Botmaxxer",
+            description=t(
+                f"Пакет: {pack.credits} {razbor_word(pack.credits)} — Botmaxxer",
+                f"Bundle: {pack.credits} {razbor_word(pack.credits)} — Face Verdict",
+            ),
             return_url=f"https://t.me/{bot_user.username}",
         )
     except yookassa_client.YooKassaError:
@@ -1282,7 +1325,7 @@ async def cb_restart(callback: CallbackQuery, sessions: SessionManager, db_path:
 @router.callback_query(F.data == CB_ADD_PROFILE)
 async def cb_add_profile(callback: CallbackQuery, sessions: SessionManager) -> None:
     await callback.answer()
-    await callback.message.answer("Жду фото в профиль 📸")
+    await callback.message.answer(t("Жду фото в профиль 📸", "Waiting for your side-profile photo 📸"))
 
 
 @router.callback_query(F.data == CB_RETRY)
@@ -2065,3 +2108,12 @@ async def _send_recommendations(chat: Message, result: AnalysisResult, recommend
         pdf_path = Path(tmp_dir) / "recommendations.pdf"
         await render_recommendations_pdf(result, recommendations, pdf_path)
         await chat.answer_document(FSInputFile(pdf_path), caption=RECOMMENDATIONS_PDF_CAPTION)
+
+
+# The English bot swaps every Russian text constant above for its English
+# counterpart in one place (see telegram_bot/strings_en.py); kept at the very
+# bottom so it sees every constant already defined. No-op for the Russian bot.
+if IS_EN:
+    from telegram_bot import strings_en as _strings_en
+
+    _strings_en.apply_overrides(globals())

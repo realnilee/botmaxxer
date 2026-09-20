@@ -16,6 +16,8 @@ gets a single shared module instead of another local copy.
 """
 from __future__ import annotations
 
+from cv_pipeline.lang import t
+
 # Mirrors cv_pipeline.config.PSL_TIERS' `label` values exactly (the English
 # snake_case internal tier name) -- kept as a separate dict rather than
 # importing config's tuple because a label is a stable string key, not a
@@ -24,14 +26,14 @@ from __future__ import annotations
 # tests/test_ru_labels.py's exhaustive cross-check against every
 # psl_tier_label() output for the full 0-100 range.
 PSL_TIER_LABEL_RU: dict[str, str] = {
-    "very_low": "Очень низкий",
-    "low": "Низкий",
-    "below_average": "Ниже среднего",
-    "average": "Средний",
-    "above_average": "Выше среднего",
-    "high": "Высокий",
-    "very_high": "Очень высокий",
-    "exceptional": "Исключительный",
+    "very_low": t("Очень низкий", "Very low"),
+    "low": t("Низкий", "Low"),
+    "below_average": t("Ниже среднего", "Below average"),
+    "average": t("Средний", "Average"),
+    "above_average": t("Выше среднего", "Above average"),
+    "high": t("Высокий", "High"),
+    "very_high": t("Очень высокий", "Very high"),
+    "exceptional": t("Исключительный", "Exceptional"),
 }
 
 
@@ -42,5 +44,5 @@ def psl_tier_label_ru(tier_label: "str | None") -> str:
     or missing key degrades to 'н/д' rather than leaking the raw English
     string -- see docs/06_face_engine_redesign.md sec.30."""
     if not tier_label:
-        return "н/д"
-    return PSL_TIER_LABEL_RU.get(tier_label, "н/д")
+        return t("н/д", "n/a")
+    return PSL_TIER_LABEL_RU.get(tier_label, t("н/д", "n/a"))

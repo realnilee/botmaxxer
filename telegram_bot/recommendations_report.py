@@ -26,14 +26,15 @@ from pathlib import Path
 from typing import Optional
 
 from cv_pipeline.presentation_types import AnalysisResult
+from cv_pipeline.lang import t
 from cv_pipeline.recommendations import RecommendationItem, RecommendationResult
 from report.pdf_report import MetricRow, ReportSection, build_pdf_report
 
-REPORT_TITLE = "Рекомендации"
+REPORT_TITLE = t("Рекомендации", "Recommendations")
 
 
 def _fmt_score(score: Optional[float]) -> str:
-    return f"{score:.0f}/100" if score is not None else "н/д"
+    return f"{score:.0f}/100" if score is not None else t("н/д", "n/a")
 
 
 def _row(item: RecommendationItem) -> MetricRow:
@@ -44,10 +45,12 @@ def _summary_section(analysis: AnalysisResult, recommendations: RecommendationRe
     score = analysis.psl.score_0_100 if analysis.psl is not None else None
     tier = analysis.psl.tier_label if analysis.psl is not None else None
     free_text = [
-        f"PSL: {tier or 'н/д'}",
-        (
+        f"PSL: {tier or t('н/д', 'n/a')}",
+        t(
             f"Приоритетных зон: {recommendations.total_priority_candidates} · "
-            f"сильных сторон: {recommendations.total_strength_candidates}"
+            f"сильных сторон: {recommendations.total_strength_candidates}",
+            f"Priority areas: {recommendations.total_priority_candidates} · "
+            f"strengths: {recommendations.total_strength_candidates}",
         ),
     ]
     return ReportSection(title=REPORT_TITLE, headline_score=score, free_text=free_text)
@@ -55,14 +58,14 @@ def _summary_section(analysis: AnalysisResult, recommendations: RecommendationRe
 
 def _priorities_section(recommendations: RecommendationResult) -> ReportSection:
     rows = [_row(item) for item in recommendations.priorities]
-    free_text = [] if rows else ["Явных зон повышенного внимания не выявлено."]
-    return ReportSection(title="🎯 Приоритетные зоны внимания", rows=rows, free_text=free_text)
+    free_text = [] if rows else [t("Явных зон повышенного внимания не выявлено.", "No clear priority areas found.")]
+    return ReportSection(title=t("🎯 Приоритетные зоны внимания", "🎯 Priority areas"), rows=rows, free_text=free_text)
 
 
 def _strengths_section(recommendations: RecommendationResult) -> ReportSection:
     rows = [_row(item) for item in recommendations.strengths]
-    free_text = [] if rows else ["Явных сильных сторон не выявлено."]
-    return ReportSection(title="💪 Сильные стороны", rows=rows, free_text=free_text)
+    free_text = [] if rows else [t("Явных сильных сторон не выявлено.", "No clear strengths found.")]
+    return ReportSection(title=t("💪 Сильные стороны", "💪 Strengths"), rows=rows, free_text=free_text)
 
 
 def render_recommendations_report(

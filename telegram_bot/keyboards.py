@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
 
+from cv_pipeline.lang import t
+
 if TYPE_CHECKING:
     from telegram_bot.history import AnalysisRecord
 
@@ -18,11 +20,16 @@ if TYPE_CHECKING:
 # single source of truth handlers.py's text-message handlers match against.
 # Phase 20 sec.3/8: "анализ" retired as the user-facing noun in favor of the
 # neutral "оценка" -- see docs/06_face_engine_redesign.md sec.31.
-MENU_NEW_ANALYSIS_TEXT = "📸 Новая оценка"
-MENU_HISTORY_TEXT = "📚 Мои оценки"
-MENU_COMPARE_TEXT = "📊 Сравнить"
-MENU_HELP_TEXT = "❓ Помощь"
-MENU_SHOP_TEXT = "💳 Магазин"
+MENU_NEW_ANALYSIS_TEXT = t("📸 Новая оценка", "📸 New rating")
+MENU_HISTORY_TEXT = t("📚 Мои оценки", "📚 My ratings")
+MENU_COMPARE_TEXT = t("📊 Сравнить", "📊 Compare")
+MENU_HELP_TEXT = t("❓ Помощь", "❓ Help")
+MENU_SHOP_TEXT = t("💳 Магазин", "💳 Shop")
+
+# The unit every price in this bot is shown in and charged in: rubles for the
+# Russian bot (ЮKassa), Telegram Stars for the English one. All the *_RUB /
+# price_rub names below hold an amount in THIS unit -- the names are historical.
+CURRENCY = t("₽", "⭐")
 
 # Monetization: single paid product for now (the full HTML report -- see
 # CB_BUY_FULL_REPORT below and handlers.py's /shop screen). Reused verbatim
@@ -52,15 +59,18 @@ class Pack:
 
 
 PACKS: tuple[Pack, ...] = (
-    Pack("p3", credits=3, price_rub=349),
-    Pack("p5", credits=5, price_rub=549),
+    Pack("p3", credits=3, price_rub=t(349, 350)),
+    Pack("p5", credits=5, price_rub=t(549, 550)),
     Pack("p10", credits=10, price_rub=990),
 )
 PACKS_BY_ID: dict[str, Pack] = {pack.pack_id: pack for pack in PACKS}
 
 
 def razbor_word(n: int) -> str:
-    """Russian plural of "разбор" for a count: 1 разбор, 2-4 разбора, 5+ разборов."""
+    """Plural of "разбор" (English bot: "report") for a count -- Russian: 1
+    разбор, 2-4 разбора, 5+ разборов; English: 1 report, otherwise reports."""
+    if t(False, True):
+        return "report" if n == 1 else "reports"
     if n % 10 == 1 and n % 100 != 11:
         return "разбор"
     if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
@@ -183,7 +193,7 @@ def main_menu_keyboard() -> ReplyKeyboardMarkup:
 
 def start_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📸 Начать оценку", callback_data=CB_START_ANALYSIS)],
+        [InlineKeyboardButton(text=t("📸 Начать оценку", "📸 Start rating"), callback_data=CB_START_ANALYSIS)],
     ])
 
 
@@ -194,14 +204,14 @@ def consent_keyboard() -> InlineKeyboardMarkup:
     consent functions. One explicit button, no pre-checked/implicit
     agreement."""
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Согласен, продолжить", callback_data=CB_CONSENT_AGREE)],
+        [InlineKeyboardButton(text=t("✅ Согласен, продолжить", "✅ I agree, continue"), callback_data=CB_CONSENT_AGREE)],
     ])
 
 
 def delete_all_confirm_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Да, удалить всё", callback_data=CB_DELETE_ALL_YES)],
-        [InlineKeyboardButton(text="Отмена", callback_data=CB_DELETE_ALL_NO)],
+        [InlineKeyboardButton(text=t("Да, удалить всё", "Yes, delete everything"), callback_data=CB_DELETE_ALL_YES)],
+        [InlineKeyboardButton(text=t("Отмена", "Cancel"), callback_data=CB_DELETE_ALL_NO)],
     ])
 
 
@@ -217,16 +227,16 @@ def sex_selection_keyboard() -> InlineKeyboardMarkup:
     handling), just with the neutral tier vocabulary."""
     return InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="👨 Мужчина", callback_data=CB_SEX_MALE),
-            InlineKeyboardButton(text="👩 Женщина", callback_data=CB_SEX_FEMALE),
+            InlineKeyboardButton(text=t("👨 Мужчина", "👨 Male"), callback_data=CB_SEX_MALE),
+            InlineKeyboardButton(text=t("👩 Женщина", "👩 Female"), callback_data=CB_SEX_FEMALE),
         ],
     ])
 
 
 def resume_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="▶️ Продолжить", callback_data=CB_RESUME)],
-        [InlineKeyboardButton(text="🔄 Начать заново", callback_data=CB_RESTART)],
+        [InlineKeyboardButton(text=t("▶️ Продолжить", "▶️ Continue"), callback_data=CB_RESUME)],
+        [InlineKeyboardButton(text=t("🔄 Начать заново", "🔄 Start over"), callback_data=CB_RESTART)],
     ])
 
 
@@ -235,22 +245,22 @@ def waiting_for_profile_keyboard() -> InlineKeyboardMarkup:
     second front-view photo while already WAITING_FOR_PROFILE -- same 3
     options either way, see docs/06_face_engine_redesign.md sec.23."""
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📸 Добавить профиль", callback_data=CB_ADD_PROFILE)],
-        [InlineKeyboardButton(text="▶️ Продолжить с анфасом", callback_data=CB_CONTINUE_FRONT_ONLY)],
-        [InlineKeyboardButton(text="🔄 Начать заново", callback_data=CB_RESTART)],
+        [InlineKeyboardButton(text=t("📸 Добавить профиль", "📸 Add side profile"), callback_data=CB_ADD_PROFILE)],
+        [InlineKeyboardButton(text=t("▶️ Продолжить с анфасом", "▶️ Continue with front only"), callback_data=CB_CONTINUE_FRONT_ONLY)],
+        [InlineKeyboardButton(text=t("🔄 Начать заново", "🔄 Start over"), callback_data=CB_RESTART)],
     ])
 
 
 def rejection_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📸 Попробовать ещё раз", callback_data=CB_RETRY)],
-        [InlineKeyboardButton(text="🔄 Начать заново", callback_data=CB_RESTART)],
+        [InlineKeyboardButton(text=t("📸 Попробовать ещё раз", "📸 Try again"), callback_data=CB_RETRY)],
+        [InlineKeyboardButton(text=t("🔄 Начать заново", "🔄 Start over"), callback_data=CB_RESTART)],
     ])
 
 
 def cancel_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔄 Новая оценка", callback_data=CB_RESTART)],
+        [InlineKeyboardButton(text=t("🔄 Новая оценка", "🔄 New rating"), callback_data=CB_RESTART)],
     ])
 
 
@@ -258,7 +268,7 @@ def history_entry_keyboard() -> InlineKeyboardMarkup:
     """Offered right after a fresh report is sent -- a discoverable way
     into /history without cluttering the main analysis flow."""
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📚 Мои оценки", callback_data=CB_HISTORY_OPEN)],
+        [InlineKeyboardButton(text=MENU_HISTORY_TEXT, callback_data=CB_HISTORY_OPEN)],
     ])
 
 
@@ -273,13 +283,13 @@ def free_preview_keyboard(price: int = PRICE_FULL_REPORT_RUB, credits: int = 0) 
     leads to the prepaid bundles (better per-report price)."""
     if credits > 0:
         main_button = InlineKeyboardButton(
-            text=f"🔓 Открыть разбор (на балансе: {credits})", callback_data=CB_BUY_FULL_REPORT,
+            text=t(f"🔓 Открыть разбор (на балансе: {credits})", f"🔓 Unlock report (balance: {credits})"), callback_data=CB_BUY_FULL_REPORT,
         )
     else:
-        main_button = InlineKeyboardButton(text=f"💳 Купить полный разбор — {price}₽", callback_data=CB_BUY_FULL_REPORT)
+        main_button = InlineKeyboardButton(text=t(f"💳 Купить полный разбор — {price}{CURRENCY}", f"💳 Buy full report — {price}{CURRENCY}"), callback_data=CB_BUY_FULL_REPORT)
     return InlineKeyboardMarkup(inline_keyboard=[
         [main_button],
-        [InlineKeyboardButton(text="📦 Пакеты разборов — выгоднее", callback_data=CB_SHOW_PACKS)],
+        [InlineKeyboardButton(text=t("📦 Пакеты разборов — выгоднее", "📦 Report bundles — better value"), callback_data=CB_SHOW_PACKS)],
     ])
 
 
@@ -292,8 +302,8 @@ def shop_keyboard() -> InlineKeyboardMarkup:
     regular price (see PRICE_FIRST_PURCHASE_RUB's note); the second row
     opens the prepaid bundles."""
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"💳 Купить — {PRICE_FULL_REPORT_RUB}₽", callback_data=CB_BUY_FULL_REPORT)],
-        [InlineKeyboardButton(text="📦 Пакеты разборов — выгоднее", callback_data=CB_SHOW_PACKS)],
+        [InlineKeyboardButton(text=t(f"💳 Купить — {PRICE_FULL_REPORT_RUB}{CURRENCY}", f"💳 Buy — {PRICE_FULL_REPORT_RUB}{CURRENCY}"), callback_data=CB_BUY_FULL_REPORT)],
+        [InlineKeyboardButton(text=t("📦 Пакеты разборов — выгоднее", "📦 Report bundles — better value"), callback_data=CB_SHOW_PACKS)],
     ])
 
 
@@ -303,7 +313,7 @@ def packs_keyboard() -> InlineKeyboardMarkup:
     so the percentage is on the button itself."""
     rows = []
     for pack in PACKS:
-        label = f"{pack.credits} {razbor_word(pack.credits)} — {pack.price_rub}₽  (−{pack_savings_percent(pack)}%)"
+        label = f"{pack.credits} {razbor_word(pack.credits)} — {pack.price_rub}{CURRENCY}  (−{pack_savings_percent(pack)}%)"
         rows.append([InlineKeyboardButton(text=label, callback_data=f"{CB_BUY_PACK_PREFIX}{pack.pack_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -314,7 +324,7 @@ def payment_link_keyboard(confirmation_url: str) -> InlineKeyboardMarkup:
     button (not a Pay button, which only exists for Telegram's own
     send_invoice flow) to ЮKassa's own hosted checkout page."""
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="💳 Перейти к оплате", url=confirmation_url)],
+        [InlineKeyboardButton(text=t("💳 Перейти к оплате", "💳 Go to payment"), url=confirmation_url)],
     ])
 
 
@@ -327,25 +337,25 @@ def history_list_keyboard(records: "list[AnalysisRecord]", *, page: int, total_p
     rows = []
     for i, record in enumerate(records, start=1):
         rows.append([
-            InlineKeyboardButton(text=f"👁 Открыть {i}", callback_data=history_view_callback_data(record.id)),
+            InlineKeyboardButton(text=t(f"👁 Открыть {i}", f"👁 Open {i}"), callback_data=history_view_callback_data(record.id)),
             InlineKeyboardButton(text=f"🗑 {i}", callback_data=history_delete_callback_data(record.id, page)),
         ])
     nav_row = []
     if page > 0:
-        nav_row.append(InlineKeyboardButton(text="← Назад", callback_data=history_page_callback_data(page - 1)))
+        nav_row.append(InlineKeyboardButton(text=t("← Назад", "← Back"), callback_data=history_page_callback_data(page - 1)))
     if page < total_pages - 1:
-        nav_row.append(InlineKeyboardButton(text="Вперёд →", callback_data=history_page_callback_data(page + 1)))
+        nav_row.append(InlineKeyboardButton(text=t("Вперёд →", "Next →"), callback_data=history_page_callback_data(page + 1)))
     if nav_row:
         rows.append(nav_row)
     if total >= 2:
-        rows.append([InlineKeyboardButton(text="📊 Сравнить", callback_data=CB_HISTORY_COMPARE_START)])
+        rows.append([InlineKeyboardButton(text=MENU_COMPARE_TEXT, callback_data=CB_HISTORY_COMPARE_START)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def history_delete_confirm_keyboard(analysis_id: int, page: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Да, удалить", callback_data=history_delete_yes_callback_data(analysis_id, page))],
-        [InlineKeyboardButton(text="Отмена", callback_data=history_delete_no_callback_data(analysis_id, page))],
+        [InlineKeyboardButton(text=t("Да, удалить", "Yes, delete"), callback_data=history_delete_yes_callback_data(analysis_id, page))],
+        [InlineKeyboardButton(text=t("Отмена", "Cancel"), callback_data=history_delete_no_callback_data(analysis_id, page))],
     ])
 
 
@@ -362,7 +372,7 @@ def history_compare_select_keyboard(
             data = history_compare_pick_older_callback_data(record.id)
         else:
             data = history_compare_pick_newer_callback_data(older_id, record.id)
-        rows.append([InlineKeyboardButton(text=f"Выбрать {i}", callback_data=data)])
+        rows.append([InlineKeyboardButton(text=t(f"Выбрать {i}", f"Select {i}"), callback_data=data)])
 
     nav_row = []
     if step == 1:
@@ -370,11 +380,11 @@ def history_compare_select_keyboard(
     else:
         page_data = lambda p: history_compare_page2_callback_data(older_id, p)  # noqa: E731
     if page > 0:
-        nav_row.append(InlineKeyboardButton(text="← Назад", callback_data=page_data(page - 1)))
+        nav_row.append(InlineKeyboardButton(text=t("← Назад", "← Back"), callback_data=page_data(page - 1)))
     if page < total_pages - 1:
-        nav_row.append(InlineKeyboardButton(text="Вперёд →", callback_data=page_data(page + 1)))
+        nav_row.append(InlineKeyboardButton(text=t("Вперёд →", "Next →"), callback_data=page_data(page + 1)))
     if nav_row:
         rows.append(nav_row)
 
-    rows.append([InlineKeyboardButton(text="❌ Отмена", callback_data=CB_HISTORY_COMPARE_CANCEL)])
+    rows.append([InlineKeyboardButton(text=t("❌ Отмена", "❌ Cancel"), callback_data=CB_HISTORY_COMPARE_CANCEL)])
     return InlineKeyboardMarkup(inline_keyboard=rows)

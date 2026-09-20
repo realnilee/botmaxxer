@@ -47,6 +47,7 @@ from telegram_bot import history
 from telegram_bot.comparison import ComparisonResult, compare_analysis_results
 from telegram_bot.comparison_report import render_comparison_report
 from telegram_bot.recommendations_report import render_recommendations_report
+from cv_pipeline.lang import t
 
 logger = logging.getLogger(__name__)
 
@@ -68,10 +69,10 @@ def decode_photo_bytes(data: bytes) -> np.ndarray:
 
 
 _STAGE_LABELS_RU = {
-    "quality": "качество фото",
-    "face_detection": "лицо не найдено",
-    "angle_mismatch": "неверный ракурс",
-    "excessive_tilt": "сильный наклон",
+    "quality": t("качество фото", "photo quality"),
+    "face_detection": t("лицо не найдено", "face not found"),
+    "angle_mismatch": t("неверный ракурс", "wrong angle"),
+    "excessive_tilt": t("сильный наклон", "head tilted too much"),
 }
 
 # Phase 11 sec.11: researched the ACTUAL current strings cv_pipeline.quality.
@@ -91,12 +92,12 @@ _STAGE_LABELS_RU = {
 # told about) falls back to itself rather than crashing or hiding the
 # reason -- see format_rejection_message's fallback in _friendly_reason.
 _QUALITY_REASON_PREFIXES_RU: tuple[tuple[str, str], ...] = (
-    ("resolution too low", "слишком маленькое изображение"),
-    ("image too blurry", "фотография смазана или не в фокусе"),
-    ("image too dark", "слишком тёмное изображение"),
-    ("image too bright", "слишком яркое изображение"),
-    ("too many overexposed pixels", "слишком яркое изображение (пересвет)"),
-    ("too many underexposed pixels", "слишком тёмное изображение (недосвет)"),
+    ("resolution too low", t("слишком маленькое изображение", "the image is too small")),
+    ("image too blurry", t("фотография смазана или не в фокусе", "the photo is blurry or out of focus")),
+    ("image too dark", t("слишком тёмное изображение", "the image is too dark")),
+    ("image too bright", t("слишком яркое изображение", "the image is too bright")),
+    ("too many overexposed pixels", t("слишком яркое изображение (пересвет)", "the image is too bright (overexposed)")),
+    ("too many underexposed pixels", t("слишком тёмное изображение (недосвет)", "the image is too dark (underexposed)")),
 )
 
 
@@ -115,19 +116,19 @@ def format_rejection_message(photo: PhotoMetadata) -> str:
     presents it in Russian. `_friendly_reason` maps KNOWN, STABLE English
     prefixes to Russian phrasing (deduplicated, order-preserving) -- see
     module-level comment above for the audit this was based on."""
-    stage_label = _STAGE_LABELS_RU.get(photo.rejection_stage or "", photo.rejection_stage or "неизвестна")
+    stage_label = _STAGE_LABELS_RU.get(photo.rejection_stage or "", photo.rejection_stage or t("неизвестна", "unknown"))
     friendly_reasons = []
     for raw in photo.rejection_reasons:
         friendly = _friendly_reason(raw)
         if friendly not in friendly_reasons:
             friendly_reasons.append(friendly)
-    reasons_text = "\n".join(f"• {r}" for r in friendly_reasons) or "• причина не указана"
+    reasons_text = "\n".join(f"• {r}" for r in friendly_reasons) or t("• причина не указана", "• no reason given")
     logger.info("event=rejection stage=%s raw_reasons=%s", photo.rejection_stage, list(photo.rejection_reasons))
-    return (
-        "Не получилось принять эту фотографию ❌\n\n"
-        f"Причина: {stage_label}\n"
-        f"{reasons_text}\n\n"
-        "Попробуй другую фотографию."
+    return t(
+        f"Не получилось принять эту фотографию ❌\n\nПричина: {stage_label}\n{reasons_text}\n\n"
+        "Попробуй другую фотографию.",
+        f"I couldn't accept this photo ❌\n\nReason: {stage_label}\n{reasons_text}\n\n"
+        "Please try a different photo.",
     )
 
 

@@ -25,6 +25,7 @@ from telegram_bot.history import init_db
 from telegram_bot.pending_purchase import PendingPurchaseStore
 from telegram_bot.ratelimit import RateLimiter
 from telegram_bot.session import SessionManager
+from cv_pipeline.lang import t
 
 logger = logging.getLogger(__name__)
 
@@ -34,15 +35,15 @@ logger = logging.getLogger(__name__)
 # menu) rather than being added just because it exists -- see sec.1's own
 # "don't list commands the bot doesn't do" instruction.
 _BOT_COMMANDS = [
-    BotCommand(command="start", description="🚀 Новая оценка"),
-    BotCommand(command="history", description="📚 Мои оценки"),
-    BotCommand(command="compare", description="📊 Сравнить оценки"),
-    BotCommand(command="help", description="❓ Помощь"),
-    BotCommand(command="privacy", description="🔒 Конфиденциальность"),
-    BotCommand(command="restart", description="🔄 Начать заново"),
-    BotCommand(command="cancel", description="❌ Отменить"),
-    BotCommand(command="shop", description="💳 Магазин"),
-    BotCommand(command="terms", description="📄 Условия и возврат"),
+    BotCommand(command="start", description=t("🚀 Новая оценка", "🚀 New rating")),
+    BotCommand(command="history", description=t("📚 Мои оценки", "📚 My ratings")),
+    BotCommand(command="compare", description=t("📊 Сравнить оценки", "📊 Compare ratings")),
+    BotCommand(command="help", description=t("❓ Помощь", "❓ Help")),
+    BotCommand(command="privacy", description=t("🔒 Конфиденциальность", "🔒 Privacy")),
+    BotCommand(command="restart", description=t("🔄 Начать заново", "🔄 Start over")),
+    BotCommand(command="cancel", description=t("❌ Отменить", "❌ Cancel")),
+    BotCommand(command="shop", description=t("💳 Магазин", "💳 Shop")),
+    BotCommand(command="terms", description=t("📄 Условия и возврат", "📄 Terms and refunds")),
 ]
 
 

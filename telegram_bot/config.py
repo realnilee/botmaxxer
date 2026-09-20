@@ -66,6 +66,9 @@ ADMIN_USER_IDS = {
     int(raw_id) for raw_id in os.environ.get("ADMIN_USER_IDS", "").split(",") if raw_id.strip()
 }
 
+# Telegram username users are told to contact (help, privacy, /terms).
+SUPPORT_USERNAME = os.environ.get("SUPPORT_USERNAME", "@realnileee").strip()
+
 # Seller requisites shown on the /terms screen (handlers.py::_terms_text) --
 # payment processors (Robokassa, ЮKassa) check that the connected resource
 # shows who the seller is. Deliberately env-only, never committed: this is
@@ -75,6 +78,17 @@ ADMIN_USER_IDS = {
 SELLER_NAME = os.environ.get("SELLER_NAME", "").strip()
 SELLER_INN = os.environ.get("SELLER_INN", "").strip()
 SELLER_EMAIL = os.environ.get("SELLER_EMAIL", "").strip()
+
+
+# How this bot takes money: "yookassa" (ЮKassa hosted checkout, rubles -- the
+# Russian bot) or "stars" (Telegram Stars invoices -- the English bot). Chosen
+# per process like BOT_LANG (see cv_pipeline/lang.py); defaults to the natural
+# pairing for the language so a plain BOT_LANG=en process works out of the box.
+from cv_pipeline.lang import IS_EN  # noqa: E402 -- kept next to its only use
+
+PAYMENT_PROVIDER = os.environ.get("PAYMENT_PROVIDER", "stars" if IS_EN else "yookassa").strip().lower()
+if PAYMENT_PROVIDER not in ("yookassa", "stars"):
+    raise RuntimeError(f"PAYMENT_PROVIDER={PAYMENT_PROVIDER!r} is not supported; use 'yookassa' or 'stars'.")
 
 
 def require_token() -> str:

@@ -20,6 +20,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from cv_pipeline.presentation_types import AnalysisResult, EmbeddedImage
+from cv_pipeline.lang import t
 
 _CARD_W = 1080
 _CARD_H = 1080
@@ -34,7 +35,11 @@ _WARN = (234, 179, 8)  # #eab308
 _BAD = (239, 68, 68)  # #ef4444
 
 _CATEGORY_ORDER = ("structural", "harmony", "presentation")
-_CATEGORY_LABELS_RU = {"structural": "СТРУКТУРА", "harmony": "ГАРМОНИЯ", "presentation": "ПОДАЧА"}
+_CATEGORY_LABELS_RU = {
+    "structural": t("СТРУКТУРА", "STRUCTURE"),
+    "harmony": t("ГАРМОНИЯ", "HARMONY"),
+    "presentation": t("ПОДАЧА", "PRESENTATION"),
+}
 
 _FONT_CACHE: dict[tuple[int, bool], ImageFont.FreeTypeFont] = {}
 
@@ -136,7 +141,7 @@ def render_preview_card(
     draw.rounded_rectangle(
         [bar_x, bar_y, bar_x + bar_w, bar_y + bar_h], radius=bar_h // 2, fill=_CARD_BG, outline=_ACCENT, width=2,
     )
-    _draw_centered_text(draw, (_CARD_W / 2, bar_y + 32), "ИЩИ В TELEGRAM", _font(22, bold=True), _MUTED)
+    _draw_centered_text(draw, (_CARD_W / 2, bar_y + 32), t("ИЩИ В TELEGRAM", "FIND US ON TELEGRAM"), _font(22, bold=True), _MUTED)
     _draw_centered_text(draw, (_CARD_W / 2, bar_y + 66), f"@{bot_username}", _font(32, bold=True), _TEXT)
 
     # --- circular avatar, cropped from the user's own uploaded photo -------

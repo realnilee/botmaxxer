@@ -35,6 +35,7 @@ from cv_pipeline.metric_registry import REGISTRY, evaluate_registry, measurement
 from cv_pipeline.metric_types import MetricResult
 from cv_pipeline.quality import QualityReport, check_photo_quality, quality_margin as compute_quality_margin
 from cv_pipeline.reference_points import FaceReferencePoints, View, resolve_reference_points
+from cv_pipeline.lang import t
 
 RejectionStage = Literal["quality", "face_detection", "angle_mismatch", "excessive_tilt"]
 
@@ -345,11 +346,13 @@ def analyze_face_photo(
         # poses, even at quality levels that pass every existing check (see
         # scripts/lighting_diagnostic.py). The message says so honestly
         # instead of implying the photo is simply unusable.
-        reason = "лицо не найдено на фото"
+        reason = t("лицо не найдено на фото", "no face found in the photo")
         if expected_view == "profile":
-            reason += (
+            reason += t(
                 " (профильные фото чувствительнее к сжатию/шуму/контрасту, чем анфас — "
-                "попробуйте менее сжатое изображение при ровном освещении)"
+                "попробуйте менее сжатое изображение при ровном освещении)",
+                " (profile photos are more sensitive to compression, noise and contrast than front photos — "
+                "try a less compressed image in even lighting)",
             )
         return FacePhotoResult(
             status="rejected",
@@ -385,7 +388,10 @@ def analyze_face_photo(
             rejection=PhotoRejection(
                 stage="angle_mismatch",
                 reasons=[
-                    f"ожидался ракурс '{expected_view}', обнаружен '{detected_bucket}' (yaw={yaw_degrees:.1f}°)"
+                    t(
+                        f"ожидался ракурс '{expected_view}', обнаружен '{detected_bucket}' (yaw={yaw_degrees:.1f}°)",
+                        f"expected a '{expected_view}' view, detected '{detected_bucket}' (yaw={yaw_degrees:.1f}°)",
+                    )
                 ],
                 quality=quality,
                 yaw_degrees=yaw_degrees,
@@ -396,10 +402,12 @@ def analyze_face_photo(
     face_height_ratio = float((oval[:, 1].max() - oval[:, 1].min()) / image_bgr.shape[0])
     soft_flags: list[str] = []
     if not (config.framing.min_face_height_ratio <= face_height_ratio <= config.framing.max_face_height_ratio):
-        soft_flags.append(
+        soft_flags.append(t(
             f"нетипичный кадр: лицо занимает {face_height_ratio:.0%} высоты фото "
-            f"(ожидается примерно {config.framing.min_face_height_ratio:.0%}-{config.framing.max_face_height_ratio:.0%})"
-        )
+            f"(ожидается примерно {config.framing.min_face_height_ratio:.0%}-{config.framing.max_face_height_ratio:.0%})",
+            f"unusual framing: the face takes up {face_height_ratio:.0%} of the photo height "
+            f"(expected roughly {config.framing.min_face_height_ratio:.0%}-{config.framing.max_face_height_ratio:.0%})",
+        ))
 
     roll_degrees = estimate_roll_degrees(landmarks_px)
     # Eye-center-line roll estimation/correction is only reliable when BOTH
@@ -433,9 +441,14 @@ def analyze_face_photo(
                 rejection=PhotoRejection(
                     stage="excessive_tilt",
                     reasons=[
-                        f"силуэт профиля выглядит наклонённым слишком сильно (~{profile_tilt_degrees:.1f}°); "
-                        f"надёжная коррекция roll для профиля недоступна (см. Phase 3.75) -- переснимите с более "
-                        f"вертикальным положением головы"
+                        t(
+                            f"силуэт профиля выглядит наклонённым слишком сильно (~{profile_tilt_degrees:.1f}°); "
+                            f"надёжная коррекция roll для профиля недоступна (см. Phase 3.75) -- переснимите с более "
+                            f"вертикальным положением головы",
+                            f"the profile silhouette looks tilted too much (~{profile_tilt_degrees:.1f}°); "
+                            f"reliable roll correction isn't available for profile photos -- please retake it with "
+                            f"your head more upright",
+                        )
                     ],
                     quality=quality,
                 ),
@@ -459,10 +472,12 @@ def analyze_face_photo(
     )
 
     if profile_tilt_degrees is not None and abs(profile_tilt_degrees) > config.framing.profile_tilt_confidence_degrees:
-        soft_flags.append(
+        soft_flags.append(t(
             f"силуэт профиля выглядит наклонённым (~{profile_tilt_degrees:.1f}°); коррекция не применяется, "
-            f"затронутые метрики получат сниженную уверенность"
-        )
+            f"затронутые метрики получат сниженную уверенность",
+            f"the profile silhouette looks tilted (~{profile_tilt_degrees:.1f}°); no correction is applied, "
+            f"the affected metrics get reduced confidence",
+        ))
 
     points = resolve_reference_points(aligned_landmarks, view=expected_view)
     metrics = evaluate_registry(

@@ -23,17 +23,18 @@ import cv2
 import numpy as np
 
 from cv_pipeline.presentation_types import AnalysisResult, EmbeddedImage
+from cv_pipeline.lang import t
 from cv_pipeline.ru_labels import psl_tier_label_ru
 from report.pdf_report import MetricRow, ReportSection, build_pdf_report
 from telegram_bot.comparison import ComparisonResult, MetricChange
 
-REPORT_TITLE = "Сравнение оценок"
+REPORT_TITLE = t("Сравнение оценок", "Ratings comparison")
 
 _STATUS_LABELS_RU = {
-    "improved": "Улучшилось",
-    "worsened": "Ухудшилось",
-    "unchanged": "Без изменений",
-    "unavailable": "Недоступно для сравнения",
+    "improved": t("Улучшилось", "Improved"),
+    "worsened": t("Ухудшилось", "Got worse"),
+    "unchanged": t("Без изменений", "Unchanged"),
+    "unavailable": t("Недоступно для сравнения", "Not available for comparison"),
 }
 
 _SIDE_BY_SIDE_HEIGHT_PX = 700
@@ -41,19 +42,19 @@ _SIDE_BY_SIDE_HEIGHT_PX = 700
 
 def _format_date(created_at_iso: str) -> str:
     try:
-        return datetime.fromisoformat(created_at_iso).strftime("%d.%m.%Y")
+        return datetime.fromisoformat(created_at_iso).strftime(t("%d.%m.%Y", "%Y-%m-%d"))
     except ValueError:
         return created_at_iso
 
 
 def _fmt_value(value: Optional[float], unit: str) -> str:
     if value is None:
-        return "нет данных"
+        return t("нет данных", "no data")
     return f"{value:.2f}{unit}" if unit else f"{value:.2f}"
 
 
 def _fmt_score(value: Optional[float]) -> str:
-    return f"{value:.1f}" if value is not None else "н/д"
+    return f"{value:.1f}" if value is not None else t("н/д", "n/a")
 
 
 def _summary_section(comparison: ComparisonResult, older_created_at: str, newer_created_at: str) -> ReportSection:
@@ -61,15 +62,19 @@ def _summary_section(comparison: ComparisonResult, older_created_at: str, newer_
     if comparison.old_score is not None and comparison.new_score is not None:
         headline_verdict = f"{_fmt_score(comparison.old_score)} → {_fmt_score(comparison.new_score)}  ({comparison.score_delta:+.1f})"
     else:
-        headline_verdict = "недостаточно данных для сравнения оценки"
+        headline_verdict = t("недостаточно данных для сравнения оценки", "not enough data to compare the scores")
     free_text = [
         f"{old_date} vs {new_date}",
         f"PSL: {psl_tier_label_ru(comparison.old_psl_tier)} → {psl_tier_label_ru(comparison.new_psl_tier)}",
-        (
+        t(
             f"Показателей улучшилось: {comparison.improved_count} · "
             f"без изменений: {comparison.unchanged_count} · "
             f"ухудшилось: {comparison.worsened_count} · "
-            f"недоступно: {comparison.unavailable_count}"
+            f"недоступно: {comparison.unavailable_count}",
+            f"Metrics improved: {comparison.improved_count} · "
+            f"unchanged: {comparison.unchanged_count} · "
+            f"got worse: {comparison.worsened_count} · "
+            f"unavailable: {comparison.unavailable_count}",
         ),
     ]
     return ReportSection(
@@ -84,13 +89,13 @@ def _metric_row(change: MetricChange) -> MetricRow:
     if change.raw_delta is not None:
         note = f"Δ {change.raw_delta:+.2f}{change.unit}"
     else:
-        note = "метрика недоступна в одной из оценок"
+        note = t("метрика недоступна в одной из оценок", "metric unavailable in one of the ratings")
     return MetricRow(name=name, value=value, evidence=change.evidence_tier, note=note)
 
 
 def _metrics_section(comparison: ComparisonResult) -> ReportSection:
     rows = [_metric_row(change) for change in comparison.metric_changes]
-    return ReportSection(title="Детальное сравнение показателей", rows=rows)
+    return ReportSection(title=t("Детальное сравнение показателей", "Detailed metric comparison"), rows=rows)
 
 
 def _decode_embedded_image(image: Optional[EmbeddedImage]) -> Optional[np.ndarray]:
@@ -130,8 +135,8 @@ def _side_by_side(old_img: Optional[np.ndarray], new_img: Optional[np.ndarray]) 
 def _photo_section(title: str, older_image: Optional[EmbeddedImage], newer_image: Optional[EmbeddedImage]) -> ReportSection:
     composite = _side_by_side(_decode_embedded_image(older_image), _decode_embedded_image(newer_image))
     if composite is None:
-        return ReportSection(title=title, free_text=["Фото недоступно"])
-    return ReportSection(title=title, image_bgr=composite, free_text=["Слева — более старая оценка, справа — более новая."])
+        return ReportSection(title=title, free_text=[t("Фото недоступно", "Photo unavailable")])
+    return ReportSection(title=title, image_bgr=composite, free_text=[t("Слева — более старая оценка, справа — более новая.", "Left — the older rating, right — the newer one.")])
 
 
 def render_comparison_report(
@@ -146,8 +151,8 @@ def render_comparison_report(
     sections = [
         _summary_section(comparison, older_created_at, newer_created_at),
         _metrics_section(comparison),
-        _photo_section("Фото — анфас", older_result.front_image, newer_result.front_image),
-        _photo_section("Фото — профиль", older_result.profile_image, newer_result.profile_image),
+        _photo_section(t("Фото — анфас", "Photo — front"), older_result.front_image, newer_result.front_image),
+        _photo_section(t("Фото — профиль", "Photo — profile"), older_result.profile_image, newer_result.profile_image),
     ]
     build_pdf_report(sections, output_path, title=REPORT_TITLE)
     return output_path
