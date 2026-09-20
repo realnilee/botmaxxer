@@ -66,6 +66,16 @@ ADMIN_USER_IDS = {
     int(raw_id) for raw_id in os.environ.get("ADMIN_USER_IDS", "").split(",") if raw_id.strip()
 }
 
+# Seller requisites shown on the /terms screen (handlers.py::_terms_text) --
+# payment processors (Robokassa, ЮKassa) check that the connected resource
+# shows who the seller is. Deliberately env-only, never committed: this is
+# personal data (full name, tax id) and the repository is public. Any left
+# empty is simply omitted from the screen (and a startup warning is logged,
+# see bot.py), so an unfilled placeholder can never be shown to users.
+SELLER_NAME = os.environ.get("SELLER_NAME", "").strip()
+SELLER_INN = os.environ.get("SELLER_INN", "").strip()
+SELLER_EMAIL = os.environ.get("SELLER_EMAIL", "").strip()
+
 
 def require_token() -> str:
     if not TELEGRAM_BOT_TOKEN:

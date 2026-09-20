@@ -235,7 +235,8 @@ HELP_TEXT = (
     f"{MENU_HISTORY_TEXT} — история сохраняется и доступна даже после перезапуска бота. Там же можно "
     "открыть или удалить любую сохранённую оценку.\n"
     f"{MENU_COMPARE_TEXT} — можно сравнить две сохранённые оценки между собой и увидеть, что изменилось.\n"
-    "/privacy — какие данные сохраняются, какие нет, и как их удалить.\n\n"
+    "/privacy — какие данные сохраняются, какие нет, и как их удалить.\n"
+    "/terms — стоимость, условия, возврат и реквизиты.\n\n"
     "Как фотографироваться:\n"
     "• Анфас — смотри прямо в камеру, лицо полностью в кадре, без сильных фильтров.\n"
     "• Профиль — строго сбоку, максимально чистый ракурс, без волос на лице.\n"
@@ -399,11 +400,29 @@ FREE_PREVIEW_PACKS_LINE = "📦 Берёшь пакетом — каждый р�
 # prior analysis (see _send_shop_screen), since this is also the screen
 # Telegram's payment-provider verification form asks for a screenshot of
 # (product description + fixed price + a buy button).
+def _price_list_lines() -> list[str]:
+    """The full price list -- single report, first-purchase price, bundles --
+    shared by the shop screen and /terms so the two can never disagree (a
+    payment processor's moderator compares them)."""
+    lines = [
+        f"▫️ 1 разбор — {PRICE_FULL_REPORT_RUB}₽",
+        f"▫️ Первая покупка — {PRICE_FIRST_PURCHASE_RUB}₽ (один раз, для новых покупателей)",
+    ]
+    for pack in PACKS:
+        lines.append(
+            f"▫️ {pack.credits} {razbor_word(pack.credits)} — {pack.price_rub}₽ "
+            f"({pack_price_per_report(pack)}₽/шт, −{pack_savings_percent(pack)}%)"
+        )
+    return lines
+
+
 SHOP_SCREEN_TEXT = (
     "💳 Botmaxxer — AI-анализ лица\n\n"
     "Полный разбор внешности по фото: подробные метрики лица, аннотации "
-    "прямо на твоём фото и персональные рекомендации.\n\n"
-    f"Полный HTML-отчёт — {PRICE_FULL_REPORT_RUB}₽"
+    "прямо на твоём фото и персональные рекомендации. Отчёт приходит в чат "
+    "сразу после оплаты.\n\n"
+    "Стоимость:\n" + "\n".join(_price_list_lines()) + "\n\n"
+    "📄 Условия, возврат и реквизиты — /terms"
 )
 
 # Shown when YOOKASSA_SHOP_ID/YOOKASSA_SECRET_KEY are unset (see
@@ -690,6 +709,52 @@ async def cmd_restart(message: Message, sessions: SessionManager, db_path: Path)
 async def cmd_privacy(message: Message) -> None:
     logger.info("user_id=%s event=privacy_viewed", message.from_user.id)
     await message.answer(PRIVACY_TEXT)
+
+
+TERMS_REFUND_TEXT = (
+    "Возврат и отказ от услуги:\n"
+    "• Отчёт формируется автоматически и отправляется в чат сразу после оплаты.\n"
+    "• Если оплата прошла, а отчёт не пришёл или пришёл повреждённым и получить его повторно не удалось — "
+    "вернём полную стоимость. Напиши в поддержку в течение 14 дней после оплаты и укажи время платежа.\n"
+    "• Разборы из пакета, которые ты ещё не открыл, можно вернуть: стоимость неиспользованных разборов "
+    "возвращается по заявке в поддержку в течение 14 дней после оплаты пакета.\n"
+    "• После того как отчёт получен, услуга считается оказанной в полном объёме — возврат за него не производится.\n"
+    "• Возврат делается тем же способом, которым была оплата, в срок до 10 рабочих дней после одобрения заявки."
+)
+
+
+def _terms_text() -> str:
+    """The /terms screen: who the seller is, what is sold and for how much,
+    how delivery works, and the refund procedure -- the items a payment
+    processor checks on the connected resource before activating a shop.
+    Seller requisites come from env (config.SELLER_*) and any that are unset
+    are omitted rather than shown as a placeholder."""
+    seller = ["📄 Условия оказания услуг", "", "Исполнитель:"]
+    if bot_config.SELLER_NAME:
+        seller.append(f"{bot_config.SELLER_NAME}, самозанятый (плательщик налога на профессиональный доход)")
+    if bot_config.SELLER_INN:
+        seller.append(f"ИНН: {bot_config.SELLER_INN}")
+    if bot_config.SELLER_EMAIL:
+        seller.append(f"E-mail: {bot_config.SELLER_EMAIL}")
+    seller.append(f"Поддержка в Telegram: {SUPPORT_USERNAME}")
+
+    sections = [
+        "\n".join(seller),
+        "Услуга:\nAI-анализ лица по фотографии: итоговая оценка, разбор по категориям, метрики с аннотациями на "
+        "фото и рекомендации. Результат носит развлекательный характер и не является медицинской или научной оценкой.",
+        "Стоимость (цены в рублях):\n" + "\n".join(_price_list_lines()),
+        "Оплата и получение:\nОплата банковской картой на защищённой странице платёжного сервиса. Полный отчёт "
+        "(изображение и HTML-файл) отправляется в этот чат автоматически сразу после подтверждения оплаты.",
+        TERMS_REFUND_TEXT,
+        "Персональные данные и удаление истории — /privacy.",
+    ]
+    return "\n\n".join(sections)
+
+
+@router.message(Command("terms"))
+async def cmd_terms(message: Message) -> None:
+    logger.info("user_id=%s event=terms_viewed", message.from_user.id)
+    await message.answer(_terms_text())
 
 
 @router.message(Command("deletemydata"))

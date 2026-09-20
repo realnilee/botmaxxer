@@ -35,7 +35,7 @@ def test_bot_commands_cover_the_documented_minimum_set():
     prior analysis (Telegram's payment-provider verification form needs a
     screenshot of exactly this screen)."""
     names = {c.command for c in bot_module._BOT_COMMANDS}
-    assert names == {"start", "history", "compare", "help", "privacy", "restart", "cancel", "shop"}
+    assert names == {"start", "history", "compare", "help", "privacy", "restart", "cancel", "shop", "terms"}
 
 
 def test_register_commands_calls_set_my_commands_with_the_full_list():

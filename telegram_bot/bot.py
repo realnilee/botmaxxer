@@ -18,6 +18,7 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.types import BotCommand
 
 from cv_pipeline.landmarks import FaceLandmarkExtractor
+from telegram_bot import config as bot_config
 from telegram_bot.config import DATABASE_PATH, require_token
 from telegram_bot.handlers import resume_pack_payment_polls, router
 from telegram_bot.history import init_db
@@ -41,6 +42,7 @@ _BOT_COMMANDS = [
     BotCommand(command="restart", description="🔄 Начать заново"),
     BotCommand(command="cancel", description="❌ Отменить"),
     BotCommand(command="shop", description="💳 Магазин"),
+    BotCommand(command="terms", description="📄 Условия и возврат"),
 ]
 
 
@@ -69,6 +71,15 @@ async def main() -> None:
     # (FaceLandmarkExtractor, a multi-second load) for a run that can't
     # start a bot session anyway.
     token = require_token()
+
+    missing_requisites = [
+        name for name, value in (
+            ("SELLER_NAME", bot_config.SELLER_NAME), ("SELLER_INN", bot_config.SELLER_INN),
+            ("SELLER_EMAIL", bot_config.SELLER_EMAIL),
+        ) if not value
+    ]
+    if missing_requisites:
+        logger.warning("event=seller_requisites_missing missing=%s (see /terms)", ",".join(missing_requisites))
 
     try:
         init_db(DATABASE_PATH)
