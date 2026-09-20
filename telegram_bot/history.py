@@ -496,3 +496,48 @@ def list_pending_pack_payments(db_path: Path, *, max_age_seconds: float) -> list
         return [_row_to_pending_pack_payment(row) for row in rows]
     finally:
         conn.close()
+
+
+def remove_credits(db_path: Path, telegram_user_id: int, amount: int) -> int:
+    """Takes up to `amount` credits back (never below zero) and returns how
+    many were actually removed -- used when a payment is refunded, so a buyer
+    can't keep the unspent credits AND get the money back."""
+    have = get_credits(db_path, telegram_user_id)
+    take = min(have, max(amount, 0))
+    if take:
+        conn = _connect(db_path)
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE user_credits SET credits = MAX(credits - ?, 0) WHERE telegram_user_id = ?",
+                    (take, telegram_user_id),
+                )
+        finally:
+            conn.close()
+    return take
+
+
+def get_completed_pack_payment(db_path: Path, payment_id: str) -> Optional[PendingPackPayment]:
+    """A payment that was credited ('done') and not yet refunded."""
+    conn = _connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT * FROM pending_pack_payments WHERE payment_id = ? AND status = 'done'", (payment_id,),
+        ).fetchone()
+        return _row_to_pending_pack_payment(row) if row is not None else None
+    finally:
+        conn.close()
+
+
+def mark_pack_payment_refunded(db_path: Path, payment_id: str) -> bool:
+    """done -> refunded, exactly once (False if it wasn't 'done')."""
+    conn = _connect(db_path)
+    try:
+        with conn:
+            cursor = conn.execute(
+                "UPDATE pending_pack_payments SET status = 'refunded' WHERE payment_id = ? AND status = 'done'",
+                (payment_id,),
+            )
+            return cursor.rowcount == 1
+    finally:
+        conn.close()

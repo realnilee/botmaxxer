@@ -276,3 +276,31 @@ results (scores, metrics, recommendations) but never the original photo.
 - **In-memory rate limiting resets on every restart.** Acceptable at ~100
   users/day; would need a persisted store only if abuse becomes a real,
   observed problem.
+
+## Running the English bot (Face Verdict) next to the Russian one
+
+Same checkout, same virtualenv, same code -- a second systemd service with
+its own environment file. Nothing here touches the Russian bot's service,
+token, database or payments.
+
+1. Create the bot in @BotFather (name/about/description), keep its token.
+2. Create `/opt/botmaxxer/.env.en` from `.env.en.example` (BOT_LANG=en, the
+   new token, `DATABASE_PATH=data/analyses_en.sqlite3`, `PAYMENT_PROVIDER=stars`,
+   ADMIN_USER_IDS, the SELLER_* requisites) and lock it down:
+   `sudo -u botmaxxer nano /opt/botmaxxer/.env.en` then
+   `sudo chmod 600 /opt/botmaxxer/.env.en`.
+3. `sudo cp /opt/botmaxxer/deploy/botmaxxer-en.service /etc/systemd/system/`
+   `sudo systemctl daemon-reload && sudo systemctl enable --now botmaxxer-en.service`
+4. Logs: `sudo journalctl -u botmaxxer-en.service -f`. Update both bots with
+   one `git pull`, then restart both services.
+5. Backups: re-copy `deploy/botmaxxer-backup.service` (it now lists both
+   databases) and `sudo systemctl daemon-reload`.
+
+Memory: each bot process loads its own MediaPipe models (a few hundred MB
+between them); check `free -h` before starting the second one. Analyses are
+serialized per process, not across the two, so on this 2-core host a burst in
+both bots at once is slower than either alone.
+
+Stars payments need no provider setup. Refunds: `/refund <charge_id>` from an
+ADMIN_USER_IDS account (the charge id is in the log line
+`event=stars_payment_received`).

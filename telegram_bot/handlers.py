@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import sqlite3
 import tempfile
 import time
 from datetime import datetime, timedelta
@@ -18,8 +19,8 @@ from typing import Optional
 
 import numpy as np
 from aiogram import Bot, F, Router
-from aiogram.filters import Command, CommandStart
-from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardMarkup, Message
+from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardMarkup, LabeledPrice, Message, PreCheckoutQuery
 
 from cv_pipeline.landmarks import FaceLandmarkExtractor
 from cv_pipeline.lang import IS_EN, t
@@ -998,6 +999,16 @@ async def cb_buy_full_report(callback: CallbackQuery, pending_purchases: Pending
                 await callback.message.answer(REPORT_ERROR_TEXT)
             return
 
+    if bot_config.PAYMENT_PROVIDER == "stars":
+        if pending_purchases.peek(user_id) is None:
+            logger.info("user_id=%s event=buy_tapped_no_pending_analysis", user_id)
+            await callback.message.answer(PENDING_PURCHASE_EXPIRED_TEXT)
+            return
+        await _send_stars_invoice(
+            callback.bot, user_id, item_id=STARS_SINGLE_ID, credits=1, price=_price_for_user(db_path, user_id),
+        )
+        return
+
     if not bot_config.YOOKASSA_SHOP_ID or not bot_config.YOOKASSA_SECRET_KEY:
         logger.info("user_id=%s event=buy_tapped_payments_not_yet_live", user_id)
         await callback.message.answer(PAYMENTS_COMING_SOON_TEXT)
@@ -1134,6 +1145,12 @@ async def cb_buy_pack(callback: CallbackQuery, pending_purchases: PendingPurchas
         await callback.message.answer(INVALID_CALLBACK_TEXT)
         return
 
+    if bot_config.PAYMENT_PROVIDER == "stars":
+        await _send_stars_invoice(
+            callback.bot, user_id, item_id=pack.pack_id, credits=pack.credits, price=pack.price_rub,
+        )
+        return
+
     if not bot_config.YOOKASSA_SHOP_ID or not bot_config.YOOKASSA_SECRET_KEY:
         logger.info("user_id=%s event=pack_tapped_payments_not_yet_live", user_id)
         await callback.message.answer(PAYMENTS_COMING_SOON_TEXT)
@@ -1263,6 +1280,142 @@ def resume_pack_payment_polls(bot: Bot, pending_purchases: PendingPurchaseStore,
     for payment in pending:
         asyncio.create_task(_poll_pack_payment(bot, payment.payment_id, pending_purchases, db_path))
     return len(pending)
+
+
+# ---------------------------------------------------------------------------
+# Telegram Stars (the English bot's payment method, PAYMENT_PROVIDER=stars).
+# No hosted checkout and nothing to poll: Telegram itself shows the payment
+# sheet inside the chat, asks us to approve it (pre_checkout_query) and then
+# sends a successful_payment message. Everything after that reuses the
+# bundle machinery -- a single report is simply a bundle of ONE credit -- so
+# crediting is already idempotent, survives restarts, and a payment made after
+# the buyer's analysis expired still ends up as a credit instead of being lost.
+# ---------------------------------------------------------------------------
+
+STARS_PAYLOAD_PREFIX = "stars:"
+STARS_SINGLE_ID = "single"
+
+
+def _stars_item(payload: str) -> Optional[tuple[str, int, set[int]]]:
+    """(item_id, credits, amounts we would ever have invoiced) for an invoice
+    payload of ours, or None for anything else."""
+    if not payload.startswith(STARS_PAYLOAD_PREFIX):
+        return None
+    item_id = payload[len(STARS_PAYLOAD_PREFIX):]
+    if item_id == STARS_SINGLE_ID:
+        return item_id, 1, {PRICE_FIRST_PURCHASE_RUB, PRICE_FULL_REPORT_RUB}
+    pack = PACKS_BY_ID.get(item_id)
+    if pack is None:
+        return None
+    return item_id, pack.credits, {pack.price_rub}
+
+
+async def _send_stars_invoice(bot: Bot, chat_id: int, *, item_id: str, credits: int, price: int) -> None:
+    """One invoice, priced in Stars (currency XTR, no provider token; Stars
+    prices are whole stars, not minor units). The payload only says WHAT was
+    bought -- what we credit and accept always comes from the server-side
+    tables (_stars_item), never from the payload's contents."""
+    if item_id == STARS_SINGLE_ID:
+        title = t("Полный разбор", "Full report")
+        description = t(
+            "Полный разбор лица: все метрики с аннотациями на фото и рекомендации.",
+            "Your full face report: every metric annotated on your photo, plus recommendations.",
+        )
+    else:
+        title = t(f"{credits} {razbor_word(credits)}", f"{credits} {razbor_word(credits)}")
+        description = t(
+            f"Пакет из {credits} полных разборов — зачисляется на баланс.",
+            f"A bundle of {credits} full reports — added to your balance.",
+        )
+    await bot.send_invoice(
+        chat_id=chat_id, title=title, description=description, payload=f"{STARS_PAYLOAD_PREFIX}{item_id}",
+        currency="XTR", prices=[LabeledPrice(label=title, amount=price)], provider_token="",
+    )
+    logger.info("user_id=%s event=stars_invoice_sent item=%s amount=%s", chat_id, item_id, price)
+
+
+@router.pre_checkout_query()
+async def on_pre_checkout(query: PreCheckoutQuery) -> None:
+    """Telegram waits (10 s) for our yes/no before charging the buyer:
+    approve only an invoice of ours, in Stars, for an amount we could have
+    asked for."""
+    item = _stars_item(query.invoice_payload)
+    ok = item is not None and query.currency == "XTR" and query.total_amount in item[2]
+    if not ok:
+        logger.warning(
+            "user_id=%s event=stars_pre_checkout_rejected payload=%r currency=%s amount=%s",
+            query.from_user.id, query.invoice_payload, query.currency, query.total_amount,
+        )
+    await query.answer(ok=ok, error_message=None if ok else t(
+        "Не удалось подтвердить платёж. Попробуй ещё раз.", "Couldn't confirm the payment. Please try again.",
+    ))
+
+
+@router.message(F.successful_payment)
+async def on_successful_payment(message: Message, pending_purchases: PendingPurchaseStore, db_path: Path) -> None:
+    payment = message.successful_payment
+    user_id = message.from_user.id
+    item = _stars_item(payment.invoice_payload)
+    if payment.currency != "XTR" or item is None:
+        logger.error(
+            "user_id=%s event=stars_unknown_payment payload=%r currency=%s amount=%s charge_id=%s",
+            user_id, payment.invoice_payload, payment.currency, payment.total_amount, payment.telegram_payment_charge_id,
+        )
+        return
+    item_id, credits, _amounts = item
+    charge_id = payment.telegram_payment_charge_id
+    try:
+        history.create_pending_pack_payment(
+            db_path, payment_id=charge_id, telegram_user_id=user_id, pack_id=item_id, credits=credits,
+            amount_rub=payment.total_amount,
+        )
+    except sqlite3.IntegrityError:
+        logger.info("user_id=%s event=stars_payment_already_processed charge_id=%s", user_id, charge_id)
+        return
+    logger.info("user_id=%s event=stars_payment_received charge_id=%s item=%s amount=%s", user_id, charge_id, item_id, payment.total_amount)
+    await _finish_pack_payment(message.bot, charge_id, pending_purchases, db_path)
+
+
+@router.message(Command("paysupport"))
+async def cmd_paysupport(message: Message) -> None:
+    """Telegram requires every bot that takes payments to answer /paysupport
+    with how to get help with a payment."""
+    logger.info("user_id=%s event=paysupport_viewed", message.from_user.id)
+    await message.answer(f"{TERMS_REFUND_TEXT}\n\n{SUPPORT_LINE}")
+
+
+@router.message(Command("refund"))
+async def cmd_refund(message: Message, command: CommandObject, db_path: Path) -> None:
+    """Operator-only: /refund <telegram_payment_charge_id> returns a Stars
+    payment to the buyer and takes back the credits it bought (as many as are
+    still unspent). The charge id is what /paysupport requests and the bot's
+    own logs (event=stars_payment_received) show."""
+    if message.from_user.id not in bot_config.ADMIN_USER_IDS:
+        return
+    charge_id = (command.args or "").strip()
+    if not charge_id:
+        await message.answer("Usage: /refund <telegram_payment_charge_id>")
+        return
+    payment = history.get_completed_pack_payment(db_path, charge_id)
+    if payment is None:
+        await message.answer("No credited payment with that id (unknown, still pending, or already refunded).")
+        return
+    try:
+        await message.bot.refund_star_payment(user_id=payment.telegram_user_id, telegram_payment_charge_id=charge_id)
+    except Exception as exc:
+        logger.exception("user_id=%s event=stars_refund_failed charge_id=%s", message.from_user.id, charge_id)
+        await message.answer(f"Telegram refused the refund: {type(exc).__name__}. Nothing was changed.")
+        return
+    history.mark_pack_payment_refunded(db_path, charge_id)
+    removed = history.remove_credits(db_path, payment.telegram_user_id, payment.credits)
+    logger.info(
+        "user_id=%s event=stars_refunded charge_id=%s buyer=%s amount=%s credits_removed=%s",
+        message.from_user.id, charge_id, payment.telegram_user_id, payment.amount_rub, removed,
+    )
+    await message.answer(
+        f"Refunded {payment.amount_rub}⭐ to user {payment.telegram_user_id}; "
+        f"{removed} of the {payment.credits} credit(s) it bought were still unspent and were taken back."
+    )
 
 
 async def _send_photo_instructions(chat: Message, user_id: int) -> None:
